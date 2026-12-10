@@ -105,6 +105,11 @@
 #                              usage-sampler (root:<group> 3770) and adds SupplementaryGroups=<group> in
 #                              the unit's own drop-in. Re-applied by every `agentos upgrade`; remove the
 #                              declaration file and upgrade to leave. systemd-mode only.
+#   --mtproto install|remove   Manage the MTProto session worker of an EXISTING node (unit
+#                              <service>-mtproto, keys in /etc/<service>/mtproto.env) and exit.
+#                              `remove` logs every account out, then wipes the worker's state
+#                              directory whatever the logout answered — run it BEFORE removing
+#                              a node. systemd-mode only.
 #
 # TWO NODES ON ONE HOST: same install, twice, with a different --user/--port and
 # its own .env — that is the whole story. Nothing is shared between instances
@@ -151,6 +156,7 @@ SUDO_SCOPE="${AGENTOS_SUDO_SCOPE:-full}"
 # Empty → resolved from SERVICE_USER after args (/opt/<user>), so --user alone is
 # enough to move the whole install. An explicit --dir/$AGENTOS_DIR still wins.
 INSTALL_DIR="${AGENTOS_DIR:-}"
+MTPROTO_ACTION=""                # --mtproto install|remove: manage the MTProto session worker, then exit
 SERVICE_NAME=""                  # resolved after args: agentos | agentos-<user>
 PORT="${AGENTOS_PORT:-8787}"
 CHANNEL="${AGENTOS_CHANNEL:-stable}"
@@ -860,10 +866,11 @@ while [ $# -gt 0 ]; do
     --usage-group)  USAGE_GROUP="${2:?--usage-group needs a value}"; shift 2 ;;
     --image)        IMAGE_REF="${2:?--image needs a value}"; IMAGE_PINNED_BY_USER=1; shift 2 ;;
     --scoped-sudo)  SUDO_SCOPE="selfmgmt"; shift ;;
+    --mtproto)      MTPROTO_ACTION="${2:?--mtproto needs install or remove}"; shift 2 ;;
     -y|--yes)       ASSUME_YES=1; shift ;;
     # Line range = the whole header block above (ends one line before
     # `set -euo pipefail`). Grow the header, grow this range, or --help truncates.
-    -h|--help)      sed -n '2,142p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help)      sed -n '2,147p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *)              die "unknown option: $1 (try --help)" ;;
   esac
 done
@@ -2120,6 +2127,205 @@ if [ -n "${AGENTOS_PRINT_USAGE_GROUP:-}" ]; then
   persist_usage_group || _ug_rc=$?
   [ "$_ug_rc" = 0 ] && { reconcile_usage_group "${HOST_PREFIX}/var/lib" "${HOST_PREFIX}/etc/systemd/system" "$SERVICE_NAME" "$SERVICE_USER" || _ug_rc=$?; }
   echo "rc=${_ug_rc}"
+  exit 0
+fi
+
+# ─── MTProto session worker (--mtproto install|remove) ──────────────────────
+#
+# The worker holds members' Telegram sessions outside the node (context spec
+# product/specs/2026-10-13-mtproto-member-connector.md, F-M1/F-M2/F-M6/N3). It
+# is a second unit of the SAME instance, `<service>-mtproto`, and everything it
+# runs or reads is root-owned:
+#
+#   /usr/local/libexec/<service>-mtproto/{node,worker/}  code + runtime (copied
+#        out of the release tree, which belongs to the node's user — a file
+#        that user can rewrite must not be what holds the sessions, nor what
+#        the unit's root pre-start step executes)
+#   /etc/<service>/mtproto.env                           TG_API_ID/TG_API_HASH, 0600 root (N3)
+#   /var/lib/private/<service>-mtproto                   DynamicUser state: the sessions
+#
+# Needs systemd: without it the connector is refused, here and by the node.
+mtproto_unit()       { echo "${SERVICE_NAME}-mtproto"; }
+mtproto_env_file()   { echo "${HOST_PREFIX}/etc/${SERVICE_NAME}/mtproto.env"; }
+mtproto_libexec()    { echo "${HOST_PREFIX}/usr/local/libexec/$(mtproto_unit)"; }
+mtproto_state_dir()  { echo "${HOST_PREFIX}/var/lib/private/$(mtproto_unit)"; }
+mtproto_state_link() { echo "${HOST_PREFIX}/var/lib/$(mtproto_unit)"; }
+mtproto_units_dir()  { echo "${HOST_PREFIX}/etc/systemd/system"; }
+
+mtproto_require_systemd() {
+  [ "$INSTALL_MODE" = "systemd" ] \
+    || die "--mtproto: the MTProto worker is a systemd unit — it is not available on the Docker profile."
+  [ -d "${HOST_PREFIX}/run/systemd/system" ] \
+    || die "--mtproto: this host is not running systemd — the MTProto connector is not available here."
+}
+
+# Files of the node that may still hold the keys (the vault and .env).
+mtproto_vault_files() {
+  if $SUDO test -f "$INSTALL_DIR/.env"; then echo "$INSTALL_DIR/.env"; fi
+  $SUDO find "$INSTALL_DIR/data" -maxdepth 2 -name 'agent-secrets.env' -type f 2>/dev/null || true
+}
+
+# One key of one file, as a normalised `KEY=value` line — or exit 3 when the
+# value is not what the key can be: TG_API_ID is digits, TG_API_HASH is hex.
+# The node's .env and vault belong to the node's user, and what is copied from
+# them lands in a file root and systemd read: nothing but the two plain values
+# may cross. Read as DATA by awk — the line is never handed to a shell.
+# shellcheck disable=SC2016 # an awk program, not shell
+MTPROTO_KEY_AWK='
+  index($0, k "=") == 1 { v = substr($0, length(k) + 2); seen = 1 }
+  END {
+    if (!seen) exit 4
+    sub(/\r$/, "", v)
+    if (v ~ /^".*"$/ || v ~ /^\047.*\047$/) v = substr(v, 2, length(v) - 2)
+    if (k == "TG_API_ID"   && v !~ /^[0-9]+$/)       exit 3
+    if (k == "TG_API_HASH" && v !~ /^[0-9a-fA-F]+$/) exit 3
+    print k "=" v
+  }'
+
+# N3: the keys end up ONLY in the worker's EnvironmentFile. They are taken from
+# the file itself (a re-run), else from the node's vault/.env — and removed
+# from there. Values are streamed between files, never put on a command line,
+# and a value of the wrong shape refuses the install before anything is written.
+mtproto_move_keys() {
+  local envf dir tmp f key
+  envf="$(mtproto_env_file)"; dir="$(dirname "$envf")"
+  $SUDO mkdir -p "$dir" && $SUDO chmod 0755 "$dir"
+  tmp="$($SUDO mktemp "${dir}/.mtproto.env.XXXXXX")"
+  $SUDO chmod 0600 "$tmp"
+  for key in TG_API_ID TG_API_HASH; do
+    for f in "$envf" $(mtproto_vault_files); do
+      $SUDO test -f "$f" || continue
+      if $SUDO grep -q "^${key}=" "$f"; then
+        # Checked first, on its own: the verdict must not hide behind a pipe.
+        if ! $SUDO awk -v k="$key" "$MTPROTO_KEY_AWK" "$f" >/dev/null; then
+          $SUDO rm -f "$tmp"
+          $SUDO rmdir "$dir" 2>/dev/null || true
+          die "--mtproto: ${key} in ${f} is not a valid value (TG_API_ID is digits only, TG_API_HASH is hex only) — fix that line and re-run. Nothing was installed."
+        fi
+        $SUDO awk -v k="$key" "$MTPROTO_KEY_AWK" "$f" | $SUDO tee -a "$tmp" >/dev/null
+        break
+      fi
+    done
+  done
+  if [ "$($SUDO grep -c '^TG_API_\(ID\|HASH\)=..*' "$tmp" || true)" != "2" ]; then
+    $SUDO rm -f "$tmp"
+    die "--mtproto: TG_API_ID and TG_API_HASH were not found. Register an application at my.telegram.org and put both into $(mtproto_env_file) (0600 root), then re-run."
+  fi
+  $SUDO mv -f "$tmp" "$envf"
+  for f in $(mtproto_vault_files); do
+    if $SUDO grep -q '^TG_API_\(ID\|HASH\)=' "$f"; then
+      $SUDO sed -i '/^TG_API_\(ID\|HASH\)=/d' "$f"
+      info "TG_API_ID / TG_API_HASH removed from ${f}"
+    fi
+  done
+  ok "keys → ${envf} (0600 root)"
+}
+
+install_mtproto_worker() {
+  mtproto_require_systemd
+  local unit libexec pdir f
+  unit="$(mtproto_unit)"; libexec="$(mtproto_libexec)"; pdir="$INSTALL_DIR/current/profiles"
+  step "MTProto session worker (${unit})"
+  $SUDO test -f "$pdir/mtproto-worker/dist/cli.js" \
+    || die "--mtproto: the installed release does not ship the MTProto worker (${pdir}/mtproto-worker) — upgrade the node first."
+  { $SUDO test -f "$pdir/agentos-mtproto.service" && $SUDO test -f "$pdir/agentos-mtproto.socket"; } \
+    || die "--mtproto: the installed release does not ship the worker's units — upgrade the node first."
+  $SUDO test -x "$INSTALL_DIR/node/bin/node" || die "--mtproto: no Node runtime at $INSTALL_DIR/node"
+  id "$SERVICE_USER" >/dev/null 2>&1 || die "--mtproto: no such node user: $SERVICE_USER"
+
+  mtproto_move_keys
+
+  # A copy of the runtime and the worker that the node's user cannot rewrite.
+  # Made by root, so it is root's (ownership is deliberately not preserved),
+  # and replaced as a whole.
+  $SUDO rm -rf "${libexec}.new"
+  $SUDO mkdir -p "${libexec}.new"
+  $SUDO install -m 0755 "$INSTALL_DIR/node/bin/node" "${libexec}.new/node"
+  $SUDO cp -R --no-preserve=ownership "$pdir/mtproto-worker" "${libexec}.new/worker"
+  $SUDO chmod -R go-w "${libexec}.new"
+  $SUDO rm -rf "$libexec" && $SUDO mv "${libexec}.new" "$libexec"
+
+  $SUDO mkdir -p "$(mtproto_units_dir)"
+  for f in service socket; do
+    $SUDO sed -e "s|@@SERVICE@@|${SERVICE_NAME}|g" \
+              -e "s|@@USER@@|${SERVICE_USER}|g" \
+              -e "s|@@INSTALL_DIR@@|${INSTALL_DIR}|g" \
+              "$pdir/agentos-mtproto.${f}" \
+      | $SUDO tee "$(mtproto_units_dir)/${unit}.${f}" >/dev/null
+  done
+  $SUDO systemctl daemon-reload
+  $SUDO systemctl enable --now "${unit}.socket" "${unit}.service" \
+    || die "--mtproto: ${unit} did not start: see journalctl -u ${unit}"
+  ok "${unit}.service is running; socket /run/${unit}/rpc.sock"
+  info "the worker opens sessions only when ${SERVICE_USER} has no sudo rule and no elevated group"
+  info "(a default install grants sudo — see journalctl -u ${unit} for the unsafe_host reasons)"
+}
+
+# F-M6: a session must not outlive its node. Order is the point:
+#   1. stop the worker (two processes must not hold the same sessions),
+#   2. logout-all — tell Telegram, as root, with the worker's own keys,
+#   3. wipe the state directory — ALWAYS, whatever step 2 answered: a key on
+#      disk is worse than a live session without a key.
+# Then the units, the keys and the code go. Dies when the directory survives.
+remove_mtproto_worker() {
+  local unit libexec envf state link logout_rc=0
+  unit="$(mtproto_unit)"; libexec="$(mtproto_libexec)"; envf="$(mtproto_env_file)"
+  state="$(mtproto_state_dir)"; link="$(mtproto_state_link)"
+  step "Removing the MTProto session worker (${unit})"
+  $SUDO systemctl disable --now "${unit}.service" "${unit}.socket" >/dev/null 2>&1 || true
+
+  if $SUDO test -d "$state" && $SUDO test -f "$libexec/worker/dist/cli.js" && $SUDO test -f "$envf"; then
+    # The key file is READ, never sourced: `read` assigns the text of a line
+    # and evaluates nothing, and a value of the wrong shape ends the logout
+    # (exit 97) — the wipe below still runs. Through the inner sh so that the
+    # values reach the worker by environment, not by a command line.
+    # shellcheck disable=SC2016 # expanded by the inner sh, on purpose
+    $SUDO env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin \
+        MTPROTO_ENV="$envf" MTPROTO_STATE_DIR="$state" MTPROTO_LIBEXEC="$libexec" \
+      sh -c 'TG_API_ID=""; TG_API_HASH=""
+             while IFS="=" read -r k v || [ -n "$k" ]; do
+               case "$k" in
+                 TG_API_ID)   TG_API_ID="$v" ;;
+                 TG_API_HASH) TG_API_HASH="$v" ;;
+               esac
+             done < "$MTPROTO_ENV"
+             case "$TG_API_ID"   in ""|*[!0-9]*)       echo "mtproto.env: TG_API_ID is not a number" >&2; exit 97 ;; esac
+             case "$TG_API_HASH" in ""|*[!0-9a-fA-F]*) echo "mtproto.env: TG_API_HASH is not hex" >&2; exit 97 ;; esac
+             export TG_API_ID TG_API_HASH
+             exec timeout 180 "$MTPROTO_LIBEXEC/node" "$MTPROTO_LIBEXEC/worker/dist/cli.js" logout-all' \
+      || logout_rc=$?
+    if [ "$logout_rc" = 0 ]; then
+      ok "every account is logged out of Telegram"
+    else
+      warn "logout-all failed (exit ${logout_rc}) — the sessions are wiped anyway; members can end them in Telegram → Settings → Devices"
+    fi
+  elif $SUDO test -d "$state"; then
+    warn "the worker or its keys are gone — nothing can log the accounts out; the sessions are wiped anyway"
+  fi
+
+  $SUDO rm -rf "$state" "$link"
+  $SUDO rm -f "$(mtproto_units_dir)/${unit}.service" "$(mtproto_units_dir)/${unit}.socket" "$envf"
+  $SUDO rm -rf "$libexec" "${libexec}.new" "${HOST_PREFIX}/run/${unit}"
+  $SUDO rmdir "$(dirname "$envf")" 2>/dev/null || true
+  $SUDO systemctl daemon-reload >/dev/null 2>&1 || true
+  if $SUDO test -e "$state" || $SUDO test -L "$link" || $SUDO test -e "$link"; then
+    die "the worker's state directory survived: ${state} — remove it by hand, it holds full account keys"
+  fi
+  ok "state directory wiped: ${state}"
+  return 0
+}
+
+# "What does --mtproto leave behind?" — runs the REAL install/remove under
+# HOST_PREFIX (the hook's value) with whatever systemctl/timeout the caller put
+# on $PATH. No root, no systemd. scripts/tests/install-mtproto.test.sh.
+if [ -n "${AGENTOS_PRINT_MTPROTO:-}" ]; then
+  SUDO="${SUDO:-}"
+  HOST_PREFIX="$AGENTOS_PRINT_MTPROTO"
+  case "$MTPROTO_ACTION" in
+    install) install_mtproto_worker ;;
+    remove)  remove_mtproto_worker ;;
+    *)       die "--mtproto: expected install or remove, got '${MTPROTO_ACTION}'" ;;
+  esac
   exit 0
 fi
 
@@ -3814,6 +4020,14 @@ if [ "$(id -u)" != "0" ]; then
   SUDO="sudo"
   $SUDO -v || die "sudo failed — run as root instead."
 fi
+
+# ─── 0a. --mtproto: manage the session worker of an EXISTING node, then stop ─
+case "$MTPROTO_ACTION" in
+  "")      : ;;
+  install) install_mtproto_worker; exit 0 ;;
+  remove)  remove_mtproto_worker; exit 0 ;;
+  *)       die "--mtproto: expected install or remove, got '${MTPROTO_ACTION}'" ;;
+esac
 
 # ─── 0b. --no-docker: split off before anything Docker-specific ────────────
 #
