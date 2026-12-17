@@ -1979,6 +1979,128 @@ if [ -n "${AGENTOS_PRINT_JOURNAL_WRAPPER:-}" ]; then
   exit 0
 fi
 
+# ─── node software from the dependency list (12418agn2cw) ───────────────────
+#
+# The base set is the core's list (apps/api/src/core/deps/core-dependencies.ts,
+# field `install`), read from the release this script just unpacked:
+# `check-core-dependencies --install` installs the apt entries the host does
+# not satisfy. A release that predates the mode falls back to the same names.
+core_deps_cli() { # core_deps_cli <release-root> → path of check-core-dependencies.js
+  local c
+  for c in "$1/dist/core/deps/check-core-dependencies.js" \
+           "$1/apps/api/dist/core/deps/check-core-dependencies.js" \
+           "$1/node_modules/@agent-os/api/dist/core/deps/check-core-dependencies.js"; do
+    [ -f "$c" ] && { echo "$c"; return 0; }
+  done
+  return 1
+}
+install_core_deps_from_list() { # install_core_deps_from_list <release-root> <node> — always 0
+  local cli out
+  if cli="$(core_deps_cli "$1")" && out="$($SUDO "$2" "$cli" --install 2>&1)"; then
+    ok "${out:-base set installed from the core dependency list}"
+    return 0
+  fi
+  if [ -n "${cli:-}" ] && [ -n "${out:-}" ]; then
+    warn "base set from the list failed: ${out}"
+  else
+    warn "this release cannot install the base set from its list — installing the known names"
+  fi
+  $SUDO apt-get -o DPkg::Lock::Timeout=300 install -y -qq git bubblewrap python3 >/dev/null 2>&1 \
+    || warn "could not install git/bubblewrap/python3 — see: agentos ctl deps status"
+  return 0
+}
+
+# The apt snapshot (spec §3.2): `apt-mark showmanual` as it was when the node
+# was installed, so the drift check does not report every OS package as
+# "installed, not declared". Taken ONCE: a re-run never moves the baseline, or
+# a package the agent installed by hand would vanish into it.
+apt_snapshot_path() { echo "${HOST_PREFIX:-}$INSTALL_DIR/data/.aop/apt-baseline.txt"; }
+snapshot_apt_manual() { # always 0
+  local snap; snap="$(apt_snapshot_path)"
+  [ -e "$snap" ] && return 0
+  command -v apt-mark >/dev/null 2>&1 || return 0
+  $SUDO mkdir -p "$(dirname "$snap")" \
+    && apt-mark showmanual 2>/dev/null | $SUDO tee "$snap" >/dev/null \
+    && ok "apt snapshot → ${snap} ($(wc -l < "$snap") packages)" \
+    || warn "could not write the apt snapshot ${snap}: the drift check will report apt as not checked"
+  return 0
+}
+
+# apt for the context layer (`system:` in .agentos/deps.yaml) on a node that is
+# not root (spec §7.2): one root-owned wrapper per service user, and a sudoers
+# drop-in that allows exactly it. The wrapper refuses a package the contour's
+# deps.yaml does not declare and runs apt-get install -y --no-install-recommends.
+# The core reaches it as `sudo -n <wrapper> <deps.yaml> <package>`
+# (apps/api/src/core/deps/core-install.ts, depsAptWrapperPath).
+deps_apt_wrapper_path() { echo "/usr/local/libexec/agentos-deps/$1/apt-install"; }
+render_deps_apt_wrapper() { # render_deps_apt_wrapper <data-root> <apt-get> → body on stdout
+  cat <<EOF
+#!/bin/bash
+# AgentOS deps apt wrapper (12418agn2cw), written by install.sh. Root-owned.
+# Usage: apt-install <path to .agentos/deps.yaml under ${1}> <package[=version]>
+set -euo pipefail
+DATA_ROOT='${1}'
+APT_GET='${2}'
+EOF
+  cat <<'EOF'
+refuse() { echo "agentos-deps: $*" >&2; exit 65; }
+[ "$#" -eq 2 ] || { echo "usage: apt-install <deps.yaml> <package[=version]>" >&2; exit 64; }
+manifest="$1"; spec="$2"
+[[ "$spec" =~ ^[a-z0-9][a-z0-9+.-]*(=[A-Za-z0-9.+:~-]+)?$ ]] || refuse "not a package name: $spec"
+real="$(readlink -f -- "$manifest" 2>/dev/null)" || refuse "no such manifest: $manifest"
+case "$real" in
+  "$DATA_ROOT"/*/.agentos/deps.yaml) ;;
+  *) refuse "the manifest must be a .agentos/deps.yaml under $DATA_ROOT" ;;
+esac
+[ -f "$real" ] || refuse "no such manifest: $real"
+name="${spec%%=*}"
+declared="$(awk '
+  /^system:[[:space:]]*\[/ { l=$0; sub(/^system:[[:space:]]*\[/,"",l); sub(/\].*$/,"",l);
+    n=split(l,a,","); for(i=1;i<=n;i++){ x=a[i]; gsub(/[[:space:]"\047]/,"",x); sub(/=.*/,"",x); if(x!="") print x }; insys=0; next }
+  /^[^[:space:]#]/ { insys = ($0 ~ /^system:[[:space:]]*$/); next }
+  insys && /^[[:space:]]*-/ { l=$0; sub(/^[[:space:]]*-[[:space:]]*/,"",l); sub(/^\{[[:space:]]*/,"",l);
+    sub(/^name:[[:space:]]*/,"",l); gsub(/["\047]/,"",l); sub(/[[:space:],}#=].*$/,"",l); if(l!="") print l }
+' "$real")"
+grep -qxF -- "$name" <<<"$declared" || refuse "$name is not declared under system: in $real"
+export DEBIAN_FRONTEND=noninteractive
+exec "$APT_GET" -o DPkg::Lock::Timeout=120 install -y --no-install-recommends -- "$spec"
+EOF
+}
+render_deps_sudoers() { # render_deps_sudoers <user>
+  echo "# AgentOS (12418agn2cw): ${1} may install the apt packages its deps.yaml declares, through one wrapper only."
+  echo "${1} ALL=(root) NOPASSWD: $(deps_apt_wrapper_path "$1")"
+}
+install_deps_apt_wrapper() { # always 0; a gap is a warning (the node then refuses apt by name)
+  local dir target dropin tmp tmpw
+  target="${HOST_PREFIX:-}$(deps_apt_wrapper_path "$SERVICE_USER")"
+  dir="$(dirname "$target")"
+  dropin="${HOST_PREFIX:-}/etc/sudoers.d/${SERVICE_USER}-deps"
+  tmpw="$(mktemp)"; tmp="$(mktemp)"
+  render_deps_apt_wrapper "$INSTALL_DIR/data" "$(command -v apt-get 2>/dev/null || echo /usr/bin/apt-get)" > "$tmpw"
+  render_deps_sudoers "$SERVICE_USER" > "$tmp"
+  if ! { $SUDO mkdir -p "$dir" && $SUDO chown root:root "$dir" "$(dirname "$dir")" && $SUDO chmod 0755 "$dir" "$(dirname "$dir")"; } \
+     || ! $SUDO install -m 0755 -o root -g root "$tmpw" "$target" 2>/dev/null; then
+    warn "could not write ${target} — the node refuses apt packages of its deps.yaml (spec §7.2)"
+  elif ! resolve_visudo || ! $SUDO "$VISUDO" -cf "$tmp" >/dev/null 2>&1 \
+     || ! $SUDO install -m 0440 -o root -g root "$tmp" "$dropin" 2>/dev/null; then
+    warn "could not install ${dropin} — the node refuses apt packages of its deps.yaml (spec §7.2)"
+  else
+    ok "deps apt → ${dropin} (only ${target})"
+  fi
+  rm -f "$tmp" "$tmpw"
+  return 0
+}
+
+# The deps apt wrapper's body (driven by scripts/tests/deps-apt-wrapper.test.sh).
+if [ -n "${AGENTOS_PRINT_DEPS_APT_WRAPPER:-}" ]; then
+  render_deps_apt_wrapper "${AGENTOS_PRINT_DEPS_APT_DATA:-$INSTALL_DIR/data}" "$AGENTOS_PRINT_DEPS_APT_WRAPPER"
+  exit 0
+fi
+if [ -n "${AGENTOS_PRINT_DEPS_SUDOERS:-}" ]; then
+  render_deps_sudoers "$SERVICE_USER"
+  exit 0
+fi
+
 # ─── admin identity ─────────────────────────────────────────────────────────
 #
 # --admin takes numeric ids AND usernames, in any mix, comma separated:
@@ -3371,10 +3493,15 @@ install_systemd() {
   # visudo and is useless without sudo. A minimal Debian run as root ships
   # neither, and the drop-in used to be skipped there with a warning while the
   # install still reported success (12418agfwft).
-  # `bubblewrap`: the Codex sandbox (ensure_bwrap below adds the AppArmor
-  # profile it needs on Ubuntu 24.04).
-  $SUDO apt-get -o DPkg::Lock::Timeout=300 install -y -qq ffmpeg git tmux curl zstd jq ca-certificates acl sudo bubblewrap
-  ensure_bwrap
+  # The base set of the node (git, gh, bubblewrap, python3, ...) is NOT listed
+  # here: it is the core dependency list's, installed below from the release
+  # by `check-core-dependencies --install` (12418agn2cw). curl, jq and
+  # ca-certificates stay because this script itself needs them to fetch the
+  # release; zstd unpacks it.
+  # The apt snapshot first, before this script installs anything: the drift
+  # check's apt zone is `apt-mark showmanual` minus it (12418agn2cw).
+  snapshot_apt_manual
+  $SUDO apt-get -o DPkg::Lock::Timeout=300 install -y -qq ffmpeg tmux curl zstd jq ca-certificates acl sudo
 
   # Automatic HTTPS (12418agh2ky): resolved here, after curl/iproute are in
   # place and before write_env_systemd keys MINIAPP_URL off DOMAIN. Caddy holds
@@ -3469,6 +3596,12 @@ install_systemd() {
     rm "/tmp/${tarball}"
   fi
   $SUDO ln -sfn "$INSTALL_DIR/versions/$tag" "$INSTALL_DIR/current"
+
+  step "Base set (core dependency list)"
+  install_core_deps_from_list "$INSTALL_DIR/current" "$INSTALL_DIR/node/bin/node"
+  # `bubblewrap` came from the list; ensure_bwrap adds the AppArmor profile it
+  # needs on Ubuntu 24.04 (and installs it itself when the list could not).
+  ensure_bwrap
 
   step "Claude Code CLI"
   # Pinned to the version the image bakes; the manifest is authoritative later
@@ -3638,6 +3771,7 @@ EOF
   fi
 
   install_selfmgmt_sudoers
+  install_deps_apt_wrapper
   install_autoupdate_timer "$INSTALL_DIR/current/profiles"
 }
 
