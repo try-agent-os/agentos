@@ -41,7 +41,16 @@
 #                              changes when the tunnel restarts and live updates (SSE) do not stream
 #                              through it (view only); if neither works, bot only. A re-run or
 #                              a named instance (--user) keeps the old behaviour: bot only unless asked.
+#                              Before all of that, when the installer knows an AgentOS names service
+#                              ($AGENTOS_NAMES_URL + $AGENTOS_NAMES_PUBKEY) and has an invite, the node
+#                              first takes an AgentOS name: <name>.<zone> through a tunnel relay, with
+#                              its own certificate, on any network. Bare metal, default instance only.
+#                              Any refusal (names, relay, quota, certificate) rolls it back and the
+#                              ladder above runs as if it had never been tried; the install never fails.
 #   --auto-https               The automatic choice above, also on a re-run or a named instance.
+#   --agentos-name-invite <code>  The operator's invite for an AgentOS name (or $AGENTOS_NAME_INVITE;
+#                              the env form keeps it out of `ps`). Never put on any command line here.
+#   --no-agentos-name          Skip the AgentOS name: go straight to the ladder above.
 #   --domain <host>            HTTPS via Caddy + real certs. Needs an A record → this host, 80+443 open.
 #   --tunnel-token <token>     HTTPS via a named Cloudflare tunnel. No open ports needed. (Docker mode.)
 #   --quick                    HTTPS via a throwaway trycloudflare hostname. Demo only. (Selects Docker
@@ -223,8 +232,29 @@ ADMIN_IDS=""         # → TELEGRAM_ADMIN_USER_IDS  (all-digit values)
 ADMIN_USERNAMES=""   # → TELEGRAM_ADMIN_USERNAMES (no leading @)
 DOMAIN=""
 TUNNEL_TOKEN=""
-HTTPS_MODE=""        # caddy | cloudflared | quick | none
+HTTPS_MODE=""        # caddy | cloudflared | quick | none | name (stage 0, below)
 ASSUME_YES=0
+# ─── the AgentOS name (stage 0 of automatic HTTPS, 12418agnq7h) ─────────────
+# The names service this installer offers a name from: its base URL and its
+# pinned Ed25519 key (the core settings names.url / names.pubkey). Both empty
+# until the service is launched for the public — then they become the defaults
+# here, like DEFAULT_MANAGER_URL. Empty = no stage 0, exactly the old ladder.
+DEFAULT_NAMES_URL=""
+DEFAULT_NAMES_PUBKEY=""
+NAMES_URL="${AGENTOS_NAMES_URL:-$DEFAULT_NAMES_URL}"
+NAMES_PUBKEY="${AGENTOS_NAMES_PUBKEY:-$DEFAULT_NAMES_PUBKEY}"
+# The operator's invite. Registration is invite-only in the MVP (spec §5 p.1).
+# Kept in the environment only: it reaches `ctl names register` through
+# --invite-env, never through an argv another user could read in `ps`.
+AGENTOS_NAME_INVITE="${AGENTOS_NAME_INVITE:-}"
+NO_AGENTOS_NAME=0    # --no-agentos-name
+# frpc, the tunnel client the core runs (names.frpcPath). Same frp release and
+# checksums as the relay (scripts/release/node-relay/install-relay.sh): a bump
+# is its own PR with the e2e (scripts/tests/e2e/subdomain-relay) re-run.
+FRPC_VERSION="0.72.0"
+FRPC_SHA256_amd64="daf719b32ca2778770bb92955e231a07414d754378b9af328aa2642862479804"
+FRPC_SHA256_arm64="02180b857480302fd934e9ddbd50fe2f73229f99062f88756abc6de9df5e95cf"
+FRPC_BIN="/usr/local/bin/frpc"
 
 # ─── which hop the node may believe ─────────────────────────────────────────
 #
@@ -239,7 +269,8 @@ ASSUME_YES=0
 # client its own req.ip. Name the hop instead (task 12418agfrv3).
 trust_proxy_setting() { # trust_proxy_setting <docker|systemd> — echoes the value for $HTTPS_MODE
   case "${HTTPS_MODE:-}" in
-    caddy|cloudflared|quick)
+    # name: Caddy on this host's loopback ports behind the tunnel, as for caddy.
+    caddy|cloudflared|quick|name)
       # Docker: the caddy / cloudflared / quick sidecar reaches the node over
       # the compose bridge, and the node's port is published on 127.0.0.1 only,
       # so the peers that can exist are that bridge's private addresses.
@@ -838,6 +869,153 @@ settle_auto_https_systemd() {
   fi
 }
 
+# ─── stage 0: an AgentOS name before sslip.io (12418agnq7h) ─────────────────
+#
+# Context spec product/specs/2026-10-10-node-subdomain-relay.md §3.3, §3.6, §5
+# p.3. The node takes a name <name>.<zone> from the names service, the core runs
+# frpc to a relay (names.frpcPath), and Caddy serves the name on LOOPBACK ports
+# behind the tunnel (names.localHttpPort/localHttpsPort, 8080/8443) with its own
+# Let's Encrypt certificate — so it works behind NAT too, without :80/:443.
+#
+# Only on a FRESH bare-metal install of the default instance, with the names
+# service known (NAMES_URL + NAMES_PUBKEY) and an invite: the registration goes
+# through the running node (`agentos ctl names register`, the key is the node's
+# own, in its vault), so it happens after the first start. Explicit flags, a
+# re-run, a named instance (the host has one Caddyfile) and docker skip it (MVP).
+#
+# I1 (spec §3.6): the name is a convenience, never a dependency. ANY refusal —
+# the names service down, no quota, a bad invite, the relay unreachable, no
+# certificate — rolls back what this stage laid down (names client settings,
+# Caddy, frpc, MINIAPP_URL) and the ladder above runs as before. Never fatal.
+AGENTOS_NAME_FRPC_INSTALLED=""  # 1 when this run put frpc in place (removed on rollback)
+
+agentos_name_applies() { # agentos_name_applies <existing-install 0|1>
+  [ "$NO_AGENTOS_NAME" != "1" ] || return 1
+  [ "$HTTPS_MODE" = "auto" ] && [ "$1" = "0" ] || return 1
+  [ "$SERVICE_USER" = "agentos" ] && [ "$INSTALL_MODE" != "docker" ] || return 1
+  [ -n "$NAMES_URL" ] && [ -n "$NAMES_PUBKEY" ] && [ -n "$AGENTOS_NAME_INVITE" ]
+}
+
+frpc_arch_sha() { # frpc_arch_sha → "<arch> <sha256>" for this machine, fails on another arch
+  case "$(uname -m)" in
+    x86_64|amd64)  echo "amd64 ${FRPC_SHA256_amd64}" ;;
+    aarch64|arm64) echo "arm64 ${FRPC_SHA256_arm64}" ;;
+    *) return 1 ;;
+  esac
+}
+
+# frpc of the pinned release, its tarball checked against the pinned sha256
+# BEFORE anything is unpacked. An frpc already at that version is kept.
+install_frpc_pinned() {
+  local pin arch want tmp tar_name have
+  pin="$(frpc_arch_sha)" || { warn "frpc: no pinned build for $(uname -m)"; return 1; }
+  arch="${pin%% *}"; want="${pin#* }"
+  if [ -x "$FRPC_BIN" ]; then
+    have="$("$FRPC_BIN" --version 2>/dev/null || true)"
+    [ "$have" = "$FRPC_VERSION" ] && return 0
+  fi
+  tmp="$(mktemp -d)"
+  tar_name="frp_${FRPC_VERSION}_linux_${arch}.tar.gz"
+  if ! curl -fsSL --max-time 120 -o "$tmp/$tar_name" \
+      "https://github.com/fatedier/frp/releases/download/v${FRPC_VERSION}/${tar_name}"; then
+    rm -rf "$tmp"; warn "frpc: download of frp ${FRPC_VERSION} failed"; return 1
+  fi
+  if ! echo "${want}  $tmp/$tar_name" | sha256sum --check --status; then
+    rm -rf "$tmp"; warn "frpc: checksum mismatch for ${tar_name} — not installed"; return 1
+  fi
+  if ! tar -xzf "$tmp/$tar_name" -C "$tmp" "frp_${FRPC_VERSION}_linux_${arch}/frpc" \
+     || ! $SUDO install -m 0755 "$tmp/frp_${FRPC_VERSION}_linux_${arch}/frpc" "$FRPC_BIN"; then
+    rm -rf "$tmp"; warn "frpc: could not install ${FRPC_BIN}"; return 1
+  fi
+  rm -rf "$tmp"
+  AGENTOS_NAME_FRPC_INSTALLED=1
+  ok "frpc ${FRPC_VERSION} (sha256 verified) → ${FRPC_BIN}"
+}
+
+# `agentos ctl ...` of THIS install, as its service account. The invite rides in
+# the environment (--preserve-env), so it never lands on an argv.
+agentos_name_ctl() { # agentos_name_ctl <ctl args...>
+  local cli="$INSTALL_DIR/current/profiles/agentos"
+  if [ "$(id -u)" = 0 ]; then
+    AGENTOS_NAME_INVITE="$AGENTOS_NAME_INVITE" HOME="$INSTALL_DIR" \
+      runuser -u "$SERVICE_USER" -- "$cli" ctl "$@"
+  else
+    AGENTOS_NAME_INVITE="$AGENTOS_NAME_INVITE" \
+      $SUDO -u "$SERVICE_USER" --preserve-env=AGENTOS_NAME_INVITE env HOME="$INSTALL_DIR" "$cli" ctl "$@"
+  fi
+}
+
+# Undo everything stage 0 laid down; best effort, never fails.
+agentos_name_rollback() {
+  local envf="$INSTALL_DIR/.env"
+  # Empty names.url/names.pubkey switch the core's names client off: it stops frpc.
+  agentos_name_ctl settings set names.url "" >/dev/null 2>&1 || true
+  agentos_name_ctl settings set names.pubkey "" >/dev/null 2>&1 || true
+  $SUDO systemctl disable --now caddy >/dev/null 2>&1 || true
+  if [ "$AGENTOS_NAME_FRPC_INSTALLED" = "1" ]; then $SUDO rm -f "$FRPC_BIN"; fi
+  $SUDO sed -i '/^MINIAPP_URL=/d' "$envf" 2>/dev/null || true
+  DOMAIN=""; MINIAPP_URL=""
+}
+
+# 0 with DOMAIN = the AgentOS name, served with a valid certificate; 1 otherwise
+# (the caller rolls back). The node is already running.
+agentos_name_stage() {
+  local envf="$INSTALL_DIR/.env" answer name caddyfile
+  step "HTTPS — an AgentOS name (stage 0)"
+  wait_healthz || { warn "the node did not answer /healthz — no AgentOS name"; return 1; }
+  install_frpc_pinned || return 1
+  if ! agentos_name_ctl settings set names.url "$NAMES_URL" >/dev/null \
+     || ! agentos_name_ctl settings set names.pubkey "$NAMES_PUBKEY" >/dev/null \
+     || ! agentos_name_ctl settings set names.frpcPath "$FRPC_BIN" >/dev/null; then
+    warn "the node refused the names client settings"; return 1
+  fi
+  if ! answer="$(agentos_name_ctl names register --invite-env AGENTOS_NAME_INVITE --json 2>/dev/null)"; then
+    local why
+    why="$(jq -r '.error // empty' <<<"$answer" 2>/dev/null || true)"
+    warn "the names service did not give this node a name: ${why:0:300}"
+    return 1
+  fi
+  name="$(jq -r '.name // empty' <<<"$answer" 2>/dev/null || true)"
+  case "$name" in
+    ''|*[!a-z0-9.-]*) warn "the names service answered without a usable name"; return 1 ;;
+  esac
+  ok "AgentOS name: ${name}"
+  if ! caddyfile="$(agentos_name_ctl names caddyfile)" || [ -z "$caddyfile" ]; then
+    warn "the node rendered no Caddyfile for ${name}"; return 1
+  fi
+  $SUDO apt-get -o DPkg::Lock::Timeout=120 install -y -qq caddy || { warn "caddy could not be installed"; return 1; }
+  printf '%s\n' "$caddyfile" | $SUDO tee /etc/caddy/Caddyfile >/dev/null || return 1
+  $SUDO systemctl enable caddy >/dev/null 2>&1 || true
+  $SUDO systemctl reload caddy 2>/dev/null || $SUDO systemctl restart caddy || { warn "caddy did not start"; return 1; }
+  # The Mini App button is registered from MINIAPP_URL at boot.
+  DOMAIN="$name"; MINIAPP_URL="https://${name}/app"
+  env_upsert "$envf" MINIAPP_URL "$MINIAPP_URL"
+  $SUDO systemctl restart "$SERVICE_NAME" || return 1
+  wait_healthz || return 1
+  step "Checking https://${name} from the outside"
+  if ! verify_auto_https "$name"; then
+    warn "https://${name} did not come up with a valid certificate in ~2 minutes"
+    warn "(the relay unreachable, or it refused the tunnel: agentos domain status)."
+    return 1
+  fi
+  ok "certificate issued — the Mini App is at https://${name}/app"
+}
+
+# The name did not come: roll back, then resolve the old ladder in place of it.
+# The node was started without MINIAPP_URL; an sslip.io pick writes it (the
+# caddy block and settle_auto_https_systemd below do the rest, as before).
+agentos_name_fallback() {
+  local envf="$INSTALL_DIR/.env"
+  agentos_name_rollback
+  warn "no AgentOS name — falling back to the automatic ladder (sslip.io, quick tunnel, bot only)."
+  HTTPS_MODE="auto"; AUTO_HTTPS=""
+  auto_https_pick
+  auto_https_announce
+  if [ -n "$DOMAIN" ]; then env_upsert "$envf" MINIAPP_URL "https://${DOMAIN}/app"; fi
+  env_upsert "$envf" TRUST_PROXY "$(trust_proxy_setting systemd)"
+  $SUDO systemctl restart "$SERVICE_NAME" || true
+}
+
 # ─── args ───────────────────────────────────────────────────────────────────
 
 while [ $# -gt 0 ]; do
@@ -852,6 +1030,8 @@ while [ $# -gt 0 ]; do
     --quick)        HTTPS_MODE="quick"; shift ;;
     --no-https)     HTTPS_MODE="none"; shift ;;
     --auto-https)   HTTPS_MODE="auto"; shift ;;
+    --no-agentos-name) NO_AGENTOS_NAME=1; shift ;;
+    --agentos-name-invite) AGENTOS_NAME_INVITE="${2:?--agentos-name-invite needs a value}"; shift 2 ;;
     --docker)       INSTALL_MODE="docker"; shift ;;
     --no-docker)    INSTALL_MODE="systemd"; shift ;;
     --dir)          INSTALL_DIR="${2:?--dir needs a value}"; shift 2 ;;
@@ -870,7 +1050,7 @@ while [ $# -gt 0 ]; do
     -y|--yes)       ASSUME_YES=1; shift ;;
     # Line range = the whole header block above (ends one line before
     # `set -euo pipefail`). Grow the header, grow this range, or --help truncates.
-    -h|--help)      sed -n '2,147p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help)      sed -n '2,156p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *)              die "unknown option: $1 (try --help)" ;;
   esac
 done
@@ -905,6 +1085,11 @@ fi
 # AGENTOS_AUTO_LOCAL_IPS / AGENTOS_AUTO_BUSY_PORTS. scripts/tests/install-https.test.sh.
 if [ -n "${AGENTOS_PRINT_AUTO_HTTPS:-}" ]; then
   if auto_https_applies "${AGENTOS_AUTO_EXISTING:-0}"; then
+    HTTPS_MODE="auto"   # what the install paths do once auto_https_applies holds
+    if agentos_name_applies "${AGENTOS_AUTO_EXISTING:-0}"; then
+      printf 'mode=name domain= auto=name\n'
+      exit 0
+    fi
     auto_https_pick
     printf 'mode=%s domain=%s auto=%s\n' "$HTTPS_MODE" "${DOMAIN:-}" "$AUTO_HTTPS"
   else
@@ -3507,7 +3692,13 @@ install_systemd() {
   # place and before write_env_systemd keys MINIAPP_URL off DOMAIN. Caddy holds
   # one /etc/caddy/Caddyfile per host, so a named instance asking for
   # --auto-https never gets sslip.io — the tunnel is per instance.
-  if [ "$HTTPS_MODE" = "auto" ]; then
+  if [ "$HTTPS_MODE" = "auto" ] && agentos_name_applies "$AUTO_HTTPS_HAD_TOKEN"; then
+    # Stage 0 (12418agnq7h): the name is taken once the node runs, below; the
+    # ladder is resolved only if it does not come (agentos_name_fallback).
+    step "HTTPS — automatic: an AgentOS name first (no domain given)"
+    HTTPS_MODE="name"; AUTO_HTTPS="name"; DOMAIN=""
+    info "names service ${NAMES_URL}; --no-agentos-name skips this step."
+  elif [ "$HTTPS_MODE" = "auto" ]; then
     step "HTTPS — automatic (no domain given)"
     auto_https_pick
     if [ "$AUTO_HTTPS" = "sslip" ] && [ "$SERVICE_NAME" != "agentos" ]; then
@@ -3677,6 +3868,12 @@ install_systemd() {
       || warn "could not enable agentos-recovery-watch@${SERVICE_NAME}.timer"
   fi
 
+  # Stage 0: the AgentOS name, or — on any refusal — a clean rollback and the
+  # ladder below, exactly as if the name had never been tried (I1).
+  if [ "$AUTO_HTTPS" = "name" ]; then
+    agentos_name_stage || agentos_name_fallback
+  fi
+
   if [ "$HTTPS_MODE" = "caddy" ]; then
     step "HTTPS (Caddy)"
     # Same Caddyfile the compose "caddy" profile mounts (docker/Caddyfile,
@@ -3704,7 +3901,9 @@ install_systemd() {
   # sslip.io is kept only with a valid certificate; a quick tunnel (asked for or
   # fallen back to) is laid down here; any other mode removes a tunnel an
   # earlier run left publishing the node.
-  if [ -n "$AUTO_HTTPS" ] || [ "$HTTPS_MODE" = "quick" ]; then
+  if [ "$AUTO_HTTPS" = "name" ]; then
+    : # the AgentOS name is served by Caddy behind the core's frpc: nothing to settle
+  elif [ -n "$AUTO_HTTPS" ] || [ "$HTTPS_MODE" = "quick" ]; then
     settle_auto_https_systemd
   else
     remove_quick_tunnel_systemd
