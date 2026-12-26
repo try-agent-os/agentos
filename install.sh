@@ -2450,6 +2450,7 @@ fi
 #        the unit's root pre-start step executes)
 #   /etc/<service>/mtproto.env                           TG_API_ID/TG_API_HASH, 0600 root (N3)
 #   /var/lib/private/<service>-mtproto                   DynamicUser state: the sessions
+#   system user <service>-mtproto                        what the unit runs as (see the unit)
 #
 # Needs systemd: without it the connector is refused, here and by the node.
 mtproto_unit()       { echo "${SERVICE_NAME}-mtproto"; }
@@ -2457,6 +2458,14 @@ mtproto_env_file()   { echo "${HOST_PREFIX}/etc/${SERVICE_NAME}/mtproto.env"; }
 mtproto_libexec()    { echo "${HOST_PREFIX}/usr/local/libexec/$(mtproto_unit)"; }
 mtproto_state_dir()  { echo "${HOST_PREFIX}/var/lib/private/$(mtproto_unit)"; }
 mtproto_state_link() { echo "${HOST_PREFIX}/var/lib/$(mtproto_unit)"; }
+# The worker's own system account. A user name holds at most 31 characters
+# (systemd), a unit name may be longer: then a stable short name stands in.
+mtproto_user() {
+  local u; u="$(mtproto_unit)"
+  if [ "${#u}" -gt 31 ]; then u="mtproto-$(printf '%s' "$u" | sha256sum | cut -c1-16)"; fi
+  echo "$u"
+}
+mtproto_user_exists() { grep -q "^$(mtproto_user):" "${HOST_PREFIX}/etc/passwd" 2>/dev/null; }
 mtproto_units_dir()  { echo "${HOST_PREFIX}/etc/systemd/system"; }
 
 mtproto_require_systemd() {
@@ -2552,10 +2561,17 @@ install_mtproto_worker() {
   $SUDO chmod -R go-w "${libexec}.new"
   $SUDO rm -rf "$libexec" && $SUDO mv "${libexec}.new" "$libexec"
 
+  if ! mtproto_user_exists; then
+    $SUDO useradd --system --user-group --no-create-home --home-dir / \
+      --shell /usr/sbin/nologin "$(mtproto_user)" \
+      || die "--mtproto: could not create the system user $(mtproto_user)"
+  fi
+
   $SUDO mkdir -p "$(mtproto_units_dir)"
   for f in service socket; do
     $SUDO sed -e "s|@@SERVICE@@|${SERVICE_NAME}|g" \
               -e "s|@@USER@@|${SERVICE_USER}|g" \
+              -e "s|@@WORKER_USER@@|$(mtproto_user)|g" \
               -e "s|@@INSTALL_DIR@@|${INSTALL_DIR}|g" \
               "$pdir/agentos-mtproto.${f}" \
       | $SUDO tee "$(mtproto_units_dir)/${unit}.${f}" >/dev/null
@@ -2617,6 +2633,11 @@ remove_mtproto_worker() {
   $SUDO systemctl daemon-reload >/dev/null 2>&1 || true
   if $SUDO test -e "$state" || $SUDO test -L "$link" || $SUDO test -e "$link"; then
     die "the worker's state directory survived: ${state} — remove it by hand, it holds full account keys"
+  fi
+  # After the wipe: a freed uid must not inherit anything on disk.
+  if mtproto_user_exists; then
+    $SUDO userdel "$(mtproto_user)" >/dev/null 2>&1 \
+      || warn "could not delete the system user $(mtproto_user) — delete it by hand (userdel)"
   fi
   ok "state directory wiped: ${state}"
   return 0
