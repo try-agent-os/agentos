@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # agentos — install, upgrade and operate an AgentOS Core node.
-# Modes: docker (compose profile) | systemd (bare-metal, no Docker).
+# Modes: docker (compose profile) | systemd (bare-metal, no Docker). On macOS the
+# bare-metal mode runs on launchd: lib/macos.sh, sourced before the dispatch.
 #
 #   agentos install [installer flags]   fresh install (delegates to install.sh)
 #   agentos upgrade [--to <tag>] [--force] [--no-chain]
@@ -25,7 +26,17 @@
 # AGENTOS_HOME instead — see the systemd_* functions below.
 set -euo pipefail
 
-AGENTOS_HOME="${AGENTOS_DIR:-/opt/agentos}"
+# From bash itself, not `uname`: no process, and no PATH needed this early. The
+# override is the test seam.
+AGENTOS_OS="${AGENTOS_OS_OVERRIDE:-}"
+if [ -z "$AGENTOS_OS" ]; then
+  case "${OSTYPE:-}" in darwin*) AGENTOS_OS=Darwin ;; *) AGENTOS_OS=other ;; esac
+fi
+if [ "$AGENTOS_OS" = Darwin ]; then
+  AGENTOS_HOME="${AGENTOS_DIR:-$HOME/.agentos}"   # per user, no root (lib/macos.sh)
+else
+  AGENTOS_HOME="${AGENTOS_DIR:-/opt/agentos}"
+fi
 # Which install this invocation operates on. install.sh writes a tiny wrapper
 # per named instance (--user) that pins these three; the default node needs no
 # wrapper because these defaults ARE its layout.
@@ -3917,11 +3928,12 @@ schema_compat_judge() { # schema_compat_judge <current-dir> <target-dir> → off
   tgt_list="$(schema_migrations_of "$tgt" "$mode")" || return 2
   [ -n "$tgt_list" ] || return 2
   if schema_manifest_ok "$tgt"; then
-    retired="$(jq -r '(.retired // [])[] | select(type == "string")' "$tgt/dist/core/db/migrations.json" 2>/dev/null || true)"
+    retired="$(jq -r '(.retired // [])[] | select(type == "string")' "$tgt/dist/core/db/migrations.json" 2>/dev/null | tr '\n' ' ' || true)"
   fi
+  # `retired` is one line: the awk of macOS refuses a newline in a -v value.
   { printf '%s\n' "$cur_list" | sed 's/^/C /'; printf '%s\n' "$tgt_list" | sed 's/^/T /'; } \
     | awk -v retired="$retired" '
-        BEGIN { n = split(retired, r, "\n"); for (i = 1; i <= n; i++) if (r[i] != "") gone[r[i]] = 1 }
+        BEGIN { n = split(retired, r, " "); for (i = 1; i <= n; i++) if (r[i] != "") gone[r[i]] = 1 }
         NF < 4 || ($4 in gone) { next }
         $1 == "C" { seen[$2 " " $3] = 1; if (!($2 in max) || $3 + 0 > max[$2] + 0) max[$2] = $3; next }
         $1 == "T" && !(($2 " " $3) in seen) && ($2 in max) && $3 + 0 <= max[$2] + 0 && !($4 in dup) {
@@ -5998,6 +6010,18 @@ if [ -n "${AGENTOS_PRINT_GH_RECONCILE:-}" ]; then
   echo "rc=${_gh_rc}"
   echo "gh=$(gh_installed_version)"
   exit 0
+fi
+
+# macOS: the launchd engine takes the place of the systemd one, and adds a few
+# commands of its own (start/stop/restart/uninstall and what the agents run).
+if [ "$AGENTOS_OS" = Darwin ]; then
+  [ -r "$_CLI_HERE/lib/macos.sh" ] || die "lib/macos.sh is missing next to this CLI — re-run install.sh"
+  # shellcheck source=lib/macos.sh
+  . "$_CLI_HERE/lib/macos.sh"
+  case "${1:-}" in
+    macos-*|start|stop|restart|uninstall) macos_dispatch "$@"; exit ;;
+    autoupdate) macos_signal_env ;;
+  esac
 fi
 
 case "${1:-}" in

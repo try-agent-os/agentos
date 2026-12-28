@@ -160,6 +160,237 @@
 
 set -euo pipefail
 
+# ─── macOS (12418agmf0a) ────────────────────────────────────────────────────
+#
+# A Mac needs none of what follows this block: no apt, no systemd, no service
+# account, no root, no Docker, no Homebrew. The node lives in ~/.agentos of the
+# person who runs this and is kept up by launchd. This block fetches Node and
+# the release tree; the rest (config, launch agents, health) is `macos-setup` of
+# the CLI inside that tree (scripts/lib/macos.sh), so it always matches the
+# release. bash 3.2 and BSD tools only: /bin/bash of macOS reads this.
+if [ "${AGENTOS_OS_OVERRIDE:-$(uname -s)}" = Darwin ]; then
+  mac_say()  { printf '\n==> %s\n' "$*"; }
+  mac_ok()   { printf '    %s\n' "$*"; }
+  mac_die()  { printf '\nERROR: %s\n' "$*" >&2; exit 1; }
+  mac_help() {
+    cat <<'HELP'
+AgentOS on macOS (Apple silicon, macOS 13.5 or newer). No Docker, no root.
+
+  curl -fsSL https://raw.githubusercontent.com/try-agent-os/agentos/main/install.sh -o install.sh
+  bash install.sh
+
+  --token <bot-token>     @BotFather token; better: export TELEGRAM_BOT_TOKEN, or
+                          let the script ask (it does not echo the answer)
+  --admin <id|username>   who is admin, comma-separated; without it the first
+                          person who writes to the bot becomes the admin
+  --no-telegram           a node without a bot
+  --port <n>              loopback port, default 8787
+  --dir <path>            install root, default ~/.agentos (no spaces)
+  --version <vX.Y.Z>      this release instead of the latest one
+  --upgrade               re-run over an existing install: move to that release
+                          through `agentos upgrade` (snapshot, health gate)
+  -y, --yes               never ask
+HELP
+  }
+  mac_root="${AGENTOS_DIR:-$HOME/.agentos}"; mac_port="${AGENTOS_PORT:-}"
+  mac_bot="${TELEGRAM_BOT_TOKEN:-}"; mac_admin=""; mac_nobot="${AGENTOS_NO_TELEGRAM:-}"
+  mac_want=""; mac_yes=0; mac_upgrade=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --token|--admin|--port|--dir|--version) [ -n "${2:-}" ] || mac_die "$1 needs a value" ;;
+    esac
+    case "$1" in
+      --token)       mac_bot="$2"; shift 2 ;;
+      --admin)       mac_admin="$2"; shift 2 ;;
+      --port)        mac_port="$2"; shift 2 ;;
+      --dir)         mac_root="$2"; shift 2 ;;
+      --version)     mac_want="$2"; shift 2 ;;
+      --no-telegram) mac_nobot=1; shift ;;
+      --upgrade)     mac_upgrade=1; shift ;;
+      --no-https|--no-docker) shift ;;   # what a Mac install is anyway
+      -y|--yes)      mac_yes=1; shift ;;
+      -h|--help)     mac_help; exit 0 ;;
+      *) mac_die "$1 is not available on macOS — see: bash install.sh --help" ;;
+    esac
+  done
+
+  # Everything that can refuse does so before anything is downloaded.
+  [ "$(id -u)" != 0 ] || mac_die "run this as yourself, without sudo: the node lives in your account and needs no root"
+  case "$mac_root" in /*) ;; *) mac_die "--dir must be an absolute path" ;; esac
+  case "$mac_root" in *[!A-Za-z0-9/._-]*) mac_die "the install root may hold only letters, digits and / . _ - (got: $mac_root)" ;; esac
+  mac_conf="$mac_root/.env"
+  if [ -z "$mac_port" ]; then
+    mac_port="$(awk -F= '$1 == "PORT" { p = $2 } END { print p }' "$mac_conf" 2>/dev/null || true)"
+    mac_port="${mac_port:-8787}"
+  fi
+  case "$mac_port" in *[!0-9]*) mac_die "--port must be a number" ;; esac
+  case "$mac_want" in ''|v[0-9]*.[0-9]*.[0-9]*) ;; *) mac_die "--version must look like v4.285.0" ;; esac
+  if [ "$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" = 1 ]; then
+    mac_arch=arm64
+  else
+    case "$(uname -m)" in arm64) mac_arch=arm64 ;; x86_64) mac_arch=x64 ;; *) mac_die "unknown Mac architecture: $(uname -m)" ;; esac
+  fi
+  mac_os="$(sw_vers -productVersion)"
+  if ! awk -v v="$mac_os" 'BEGIN { split(v, a, "."); exit !(a[1] > 13 || (a[1] == 13 && a[2] >= 5)) }'; then
+    mac_die "macOS $mac_os is too old: the Node runtime of AgentOS needs macOS 13.5 or newer"
+  fi
+  if ! xcode-select -p >/dev/null 2>&1; then
+    mac_die "git is missing. Install Apple's command line tools first (a window opens, about 5 minutes): xcode-select --install — then run this again"
+  fi
+  mkdir -p "$mac_root/bin" "$mac_root/versions"
+  mac_free="$(df -Pk "$mac_root" | awk 'NR == 2 { print int($4 / 1024 / 1024) }')"
+  [ "${mac_free:-0}" -ge 6 ] || mac_die "about 6 GB of free disk space is needed, ${mac_free:-0} GB is free"
+
+  mac_have=""
+  [ ! -L "$mac_root/current" ] || mac_have="$(basename "$(readlink "$mac_root/current")")"
+  if [ -z "$mac_have" ] && nc -z 127.0.0.1 "$mac_port" >/dev/null 2>&1; then
+    mac_die "port $mac_port is already in use on this Mac — pick another one: --port 8790"
+  fi
+
+  # The bot: a flag, the environment, an earlier install, or a question.
+  if [ -z "$mac_bot" ] && [ "$mac_nobot" != 1 ] \
+     && ! grep -qE '^(TELEGRAM_BOT_TOKEN=.|AGENTOS_NO_TELEGRAM=1$)' "$mac_conf" 2>/dev/null; then
+    if [ "$mac_yes" = 1 ] || ! ( : < /dev/tty ) 2>/dev/null; then
+      mac_die "a bot token is needed: export TELEGRAM_BOT_TOKEN, or pass --no-telegram for a node without a bot"
+    fi
+    printf '\nCreate a bot in Telegram with @BotFather (/newbot) and paste its token here.\nThe token is not shown while you paste. Token: ' > /dev/tty
+    IFS= read -rs mac_bot < /dev/tty; printf '\n' > /dev/tty
+    [ -n "$mac_bot" ] || mac_die "no token given"
+    if [ -z "$mac_admin" ]; then
+      printf 'Your Telegram username (or numeric id), who will be the admin.\nEmpty: the first person who writes to the bot. Admin: ' > /dev/tty
+      IFS= read -r mac_admin < /dev/tty
+    fi
+  fi
+  if [ -n "$mac_bot" ]; then
+    grep -qE '^[0-9]+:[A-Za-z0-9_-]{20,}$' <<<"$mac_bot" || mac_die "that does not look like a bot token (123456789:AA...)"
+    mac_nobot=""
+  fi
+  mac_ids=""; mac_names=""
+  for mac_a in $(printf '%s' "$mac_admin" | tr ',' ' '); do
+    mac_a="${mac_a#@}"
+    case "$mac_a" in
+      *[!A-Za-z0-9_]*) mac_die "--admin: '$mac_a' is neither an id nor a username" ;;
+      *[!0-9]*) mac_names="${mac_names:+$mac_names,}$mac_a" ;;
+      *)        mac_ids="${mac_ids:+$mac_ids,}$mac_a" ;;
+    esac
+  done
+
+  mac_tmp="$(mktemp -d "$mac_root/.install.XXXXXX")"
+  trap 'rm -rf "$mac_tmp"' EXIT
+  mac_get() { curl -fL --retry 5 --retry-delay 3 "$@"; }
+  mac_sum() { # mac_sum <file> <sha256>
+    [ -n "$2" ] && [ "$(shasum -a 256 "$1" | cut -d' ' -f1)" = "$2" ] \
+      || mac_die "checksum mismatch: $(basename "$1") — nothing was installed, run this again"
+  }
+
+  # jq ships with macOS 15; older systems get the pinned upstream binary.
+  PATH="$mac_root/bin:$PATH"
+  if ! command -v jq >/dev/null 2>&1; then
+    mac_say "jq 1.7.1"
+    case "$mac_arch" in
+      arm64) mac_f=jq-macos-arm64; mac_s=0bbe619e663e0de2c550be2fe0d240d076799d6f8a652b70fa04aea8a8362e8a ;;
+      *)     mac_f=jq-macos-amd64; mac_s=4155822bbf5ea90f5c79cf254665975eb4274d426d0709770c21774de5407443 ;;
+    esac
+    mac_get -sS -o "$mac_tmp/jq" "https://github.com/jqlang/jq/releases/download/jq-1.7.1/$mac_f"
+    mac_sum "$mac_tmp/jq" "$mac_s"
+    chmod 0755 "$mac_tmp/jq"; mv "$mac_tmp/jq" "$mac_root/bin/jq"
+  fi
+
+  mac_say "Release"
+  mac_rel="${AGENTOS_RELEASES_URL:-https://github.com/try-agent-os/agentos/releases}"
+  mac_key="darwin-$mac_arch"
+  if [ -n "$mac_want" ]; then mac_url="$mac_rel/download/$mac_want/stable.json"; else mac_url="$mac_rel/latest/download/stable.json"; fi
+  mac_get -sS -o "$mac_tmp/stable.json" "$mac_url" || mac_die "cannot read $mac_url"
+  mac_tag="$(jq -r '.version // empty' "$mac_tmp/stable.json")"
+  mac_node="$(jq -r '.node_version // empty' "$mac_tmp/stable.json")"
+  mac_file="$(jq -r --arg k "$mac_key" '.tarballs[$k].tarball // empty' "$mac_tmp/stable.json")"
+  mac_sha="$(jq -r --arg k "$mac_key" '.tarballs[$k].tarball_sha256 // empty' "$mac_tmp/stable.json")"
+  [ -n "$mac_tag" ] && [ -n "$mac_node" ] || mac_die "the release manifest at $mac_url is not readable"
+  # Same rule as on Linux (#106): a re-run refreshes the config and never moves
+  # the version by itself; --upgrade hands the move to the CLI, below.
+  mac_target="$mac_tag"
+  if [ -n "$mac_have" ]; then
+    mac_ok "installed: $mac_have, channel: $mac_tag"
+    mac_tag="$mac_have"
+  elif [ -z "$mac_file" ] || [ -z "$mac_sha" ]; then
+    if [ "$mac_arch" = x64 ]; then
+      mac_die "release $mac_tag has no build for Macs with an Intel processor; AgentOS runs natively on Apple silicon (M1 and newer)"
+    fi
+    mac_die "release $mac_tag has no macOS build ($mac_key) — try again after the next release"
+  else
+    mac_ok "$mac_tag ($mac_key)"
+  fi
+
+  if [ ! -x "$mac_root/node/bin/node" ]; then
+    mac_say "Node $mac_node (nodejs.org)"
+    mac_n="node-v$mac_node-darwin-$mac_arch.tar.gz"
+    mac_get -sS -o "$mac_tmp/$mac_n" "https://nodejs.org/dist/v$mac_node/$mac_n"
+    mac_get -sS -o "$mac_tmp/SHASUMS256.txt" "https://nodejs.org/dist/v$mac_node/SHASUMS256.txt"
+    mac_sum "$mac_tmp/$mac_n" "$(awk -v f="$mac_n" '$2 == f { print $1 }' "$mac_tmp/SHASUMS256.txt")"
+    mkdir "$mac_tmp/node"
+    tar -xzf "$mac_tmp/$mac_n" -C "$mac_tmp/node" --strip-components 1
+    rm -rf "$mac_root/node"; mv "$mac_tmp/node" "$mac_root/node"
+  fi
+  mac_ok "node $("$mac_root/node/bin/node" --version)"
+
+  if [ ! -d "$mac_root/versions/$mac_tag" ]; then
+    [ -n "$mac_file" ] && [ "$mac_tag" = "$mac_target" ] \
+      || mac_die "the installed release $mac_tag is gone from $mac_root/versions — reinstall it with --version $mac_tag after removing $mac_root/current"
+    mac_say "AgentOS $mac_tag (about 450 MB)"
+    mac_get --progress-bar -o "$mac_tmp/$mac_file" "$mac_rel/download/$mac_tag/$mac_file"
+    mac_sum "$mac_tmp/$mac_file" "$mac_sha"
+    mac_ok "checksum verified, unpacking"
+    mkdir "$mac_tmp/tree"
+    # macOS has no zstd; Node has it built in.
+    "$mac_root/node/bin/node" -e '
+      const fs = require("fs"), zlib = require("zlib"), { pipeline } = require("stream");
+      pipeline(fs.createReadStream(process.argv[1]), zlib.createZstdDecompress(), process.stdout,
+        (e) => { if (e) { console.error(String(e)); process.exit(1); } });' "$mac_tmp/$mac_file" \
+      | tar -xf - -C "$mac_tmp/tree" || mac_die "could not unpack $mac_file"
+    [ -f "$mac_tmp/tree/profiles/lib/macos.sh" ] || mac_die "release $mac_tag predates the macOS installer — take a newer one"
+    mv "$mac_tmp/tree" "$mac_root/versions/$mac_tag"
+    ln -sfn "$mac_root/versions/$mac_tag" "$mac_root/current"
+  fi
+
+  if [ ! -x "$mac_root/node/bin/claude" ]; then
+    mac_say "Claude Code CLI"
+    PATH="$mac_root/node/bin:$PATH" "$mac_root/node/bin/node" "$mac_root/node/bin/npm" install -g \
+      --no-fund --no-audit --loglevel=error --prefix "$mac_root/node" "@anthropic-ai/claude-code@2.1.354"
+  fi
+  mac_ok "claude $("$mac_root/node/bin/claude" --version 2>/dev/null || echo 'is installed, but did not start')"
+
+  AGENTOS_DIR="$mac_root" AGENTOS_PORT="$mac_port" SETUP_BOT="$mac_bot" SETUP_NO_TELEGRAM="$mac_nobot" \
+    SETUP_ADMIN_IDS="$mac_ids" SETUP_ADMIN_NAMES="$mac_names" PATH="$mac_root/node/bin:$PATH" \
+    /bin/bash "$mac_root/current/profiles/agentos" macos-setup
+
+  if [ -n "$mac_have" ] && [ "$mac_target" != "$mac_have" ]; then
+    if [ "$mac_upgrade" = 1 ]; then
+      "$mac_root/bin/agentos" upgrade --to "$mac_target"
+    else
+      mac_ok "the version was not moved; to take $mac_target: $mac_root/bin/agentos upgrade"
+    fi
+  fi
+
+  # The CLI on PATH: a directory that is already there and writable, else the
+  # full path in the lines below.
+  mac_cli="$mac_root/bin/agentos"
+  for mac_d in "$HOME/.local/bin" /opt/homebrew/bin /usr/local/bin; do
+    case ":$PATH:" in *":$mac_d:"*) ;; *) continue ;; esac
+    if [ -d "$mac_d" ] && [ -w "$mac_d" ] && { [ ! -e "$mac_d/agentos" ] || [ -L "$mac_d/agentos" ]; }; then
+      ln -sfn "$mac_root/bin/agentos" "$mac_d/agentos"; mac_cli=agentos; break
+    fi
+  done
+  printf '\nAgentOS Node is running.\n\n'
+  if grep -qE '^TELEGRAM_BOT_TOKEN=.' "$mac_conf"; then
+    printf '  Next     write /start to your bot in Telegram, then /login to connect Claude\n'
+  else
+    printf '  Bot      not connected (add one: bash install.sh --token <bot-token>)\n'
+  fi
+  printf '  Status   %s status\n  Logs     %s logs\n  Stop     %s stop\n  Remove   %s uninstall\n' "$mac_cli" "$mac_cli" "$mac_cli" "$mac_cli"
+  printf '  Updates  install themselves. Stay logged in; on mains power the Mac is kept awake\n\n'
+  exit 0
+fi
+
 IMAGE_REPO="${AGENTOS_IMAGE_REPO:-ghcr.io/try-agent-os/agentos-core}"
 SERVICE_USER="${AGENTOS_USER:-agentos}"
 # How much of the host the service account may reach through sudo. `full` is the
