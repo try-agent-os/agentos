@@ -50,6 +50,9 @@
 #   --auto-https               The automatic choice above, also on a re-run or a named instance.
 #   --agentos-name-invite <code>  The operator's invite for an AgentOS name (or $AGENTOS_NAME_INVITE;
 #                              the env form keeps it out of `ps`). Never put on any command line here.
+#   --name <slug>              The readable alias the operator set aside for that invite: the node is
+#                              then <slug>.<zone>. An alias that is taken or not on the invite is a
+#                              warning: the install goes on with the random name.
 #   --no-agentos-name          Skip the AgentOS name: go straight to the ladder above.
 #   --domain <host>            HTTPS via Caddy + real certs. Needs an A record → this host, 80+443 open.
 #   --tunnel-token <token>     HTTPS via a named Cloudflare tunnel. No open ports needed. (Docker mode.)
@@ -247,6 +250,7 @@ NAMES_PUBKEY="${AGENTOS_NAMES_PUBKEY:-$DEFAULT_NAMES_PUBKEY}"
 # Kept in the environment only: it reaches `ctl names register` through
 # --invite-env, never through an argv another user could read in `ps`.
 AGENTOS_NAME_INVITE="${AGENTOS_NAME_INVITE:-}"
+NAME_ALIAS=""        # --name <slug>: the alias the invite sets aside (12418agjq3b)
 NO_AGENTOS_NAME=0    # --no-agentos-name
 # frpc, the tunnel client the core runs (names.frpcPath). Same frp release and
 # checksums as the relay (scripts/release/node-relay/install-relay.sh): a bump
@@ -896,6 +900,34 @@ agentos_name_applies() { # agentos_name_applies <existing-install 0|1>
   [ -n "$NAMES_URL" ] && [ -n "$NAMES_PUBKEY" ] && [ -n "$AGENTOS_NAME_INVITE" ]
 }
 
+# Why --name cannot be used on this run, on stdout; empty = it can. The HTTPS
+# mode is already resolved. An own domain always wins (relay spec §3.6).
+name_alias_ignored() { # name_alias_ignored <existing-install 0|1>
+  if [ "$NO_AGENTOS_NAME" = "1" ]; then echo "--no-agentos-name skips the AgentOS name"
+  elif [ "$HTTPS_MODE" = "caddy" ]; then echo "--domain gives this node its own address"
+  elif [ "$HTTPS_MODE" = "cloudflared" ]; then echo "--tunnel-token gives this node its own address"
+  elif [ "$HTTPS_MODE" = "quick" ]; then echo "--quick publishes a tunnel address"
+  elif [ "$HTTPS_MODE" = "none" ]; then echo "this install publishes no address (--no-https)"
+  elif [ "$1" != "0" ]; then echo "an existing install keeps its address"
+  elif [ "$SERVICE_USER" != "agentos" ]; then echo "a named instance (--user) takes no AgentOS name"
+  elif [ "$INSTALL_MODE" = "docker" ]; then echo "a Docker install takes no AgentOS name"
+  elif [ -z "$AGENTOS_NAME_INVITE" ]; then echo "it needs the operator's invite (--agentos-name-invite)"
+  elif [ -z "$NAMES_URL" ] || [ -z "$NAMES_PUBKEY" ]; then echo "no AgentOS names service is configured"
+  elif ! [[ "$NAME_ALIAS" =~ ^[a-z0-9]([a-z0-9-]{1,30}[a-z0-9])$ ]]; then
+    echo "a name is 3-32 lower-case letters, digits or hyphens"
+  fi
+}
+
+# Drops --name with one warning when it cannot be used; the install goes on.
+settle_name_alias() { # settle_name_alias <existing-install 0|1>
+  local why
+  [ -n "$NAME_ALIAS" ] || return 0
+  why="$(name_alias_ignored "$1")"
+  [ -n "$why" ] || return 0
+  warn "--name ignored: ${why}"
+  NAME_ALIAS=""
+}
+
 frpc_arch_sha() { # frpc_arch_sha → "<arch> <sha256>" for this machine, fails on another arch
   case "$(uname -m)" in
     x86_64|amd64)  echo "amd64 ${FRPC_SHA256_amd64}" ;;
@@ -953,14 +985,15 @@ agentos_name_rollback() {
   agentos_name_ctl settings set names.pubkey "" >/dev/null 2>&1 || true
   $SUDO systemctl disable --now caddy >/dev/null 2>&1 || true
   if [ "$AGENTOS_NAME_FRPC_INSTALLED" = "1" ]; then $SUDO rm -f "$FRPC_BIN"; fi
-  $SUDO sed -i '/^MINIAPP_URL=/d' "$envf" 2>/dev/null || true
+  $SUDO sed -i -e '/^MINIAPP_URL=/d' -e '/^PUBLIC_URL=/d' "$envf" 2>/dev/null || true
   DOMAIN=""; MINIAPP_URL=""
 }
 
 # 0 with DOMAIN = the AgentOS name, served with a valid certificate; 1 otherwise
 # (the caller rolls back). The node is already running.
 agentos_name_stage() {
-  local envf="$INSTALL_DIR/.env" answer name caddyfile
+  local envf="$INSTALL_DIR/.env" answer name caddyfile refusal alias_args=()
+  if [ -n "$NAME_ALIAS" ]; then alias_args=(--alias "$NAME_ALIAS"); fi
   step "HTTPS — an AgentOS name (stage 0)"
   wait_healthz || { warn "the node did not answer /healthz — no AgentOS name"; return 1; }
   install_frpc_pinned || return 1
@@ -969,16 +1002,24 @@ agentos_name_stage() {
      || ! agentos_name_ctl settings set names.frpcPath "$FRPC_BIN" >/dev/null; then
     warn "the node refused the names client settings"; return 1
   fi
-  if ! answer="$(agentos_name_ctl names register --invite-env AGENTOS_NAME_INVITE --json 2>/dev/null)"; then
+  if ! answer="$(agentos_name_ctl names register --invite-env AGENTOS_NAME_INVITE \
+      ${alias_args[@]+"${alias_args[@]}"} --json 2>/dev/null)"; then
     local why
     why="$(jq -r '.error // empty' <<<"$answer" 2>/dev/null || true)"
     warn "the names service did not give this node a name: ${why:0:300}"
     return 1
   fi
-  name="$(jq -r '.name // empty' <<<"$answer" 2>/dev/null || true)"
+  # The host the node serves: its alias when names gave it one, else the random name.
+  name="$(jq -r '.origin // .name // empty' <<<"$answer" 2>/dev/null || true)"
   case "$name" in
     ''|*[!a-z0-9.-]*) warn "the names service answered without a usable name"; return 1 ;;
   esac
+  if [ -n "$NAME_ALIAS" ]; then
+    refusal="$(jq -r '.alias_refusal // empty | "\(.code): \(.message)"' <<<"$answer" 2>/dev/null || true)"
+    if [ -n "$refusal" ]; then
+      warn "the name \"${NAME_ALIAS}\" was not given (${refusal:0:300}) — continuing as ${name}"
+    fi
+  fi
   ok "AgentOS name: ${name}"
   if ! caddyfile="$(agentos_name_ctl names caddyfile)" || [ -z "$caddyfile" ]; then
     warn "the node rendered no Caddyfile for ${name}"; return 1
@@ -990,6 +1031,7 @@ agentos_name_stage() {
   # The Mini App button is registered from MINIAPP_URL at boot.
   DOMAIN="$name"; MINIAPP_URL="https://${name}/app"
   env_upsert "$envf" MINIAPP_URL "$MINIAPP_URL"
+  env_upsert "$envf" PUBLIC_URL "https://${name}"
   $SUDO systemctl restart "$SERVICE_NAME" || return 1
   wait_healthz || return 1
   step "Checking https://${name} from the outside"
@@ -1031,6 +1073,7 @@ while [ $# -gt 0 ]; do
     --no-https)     HTTPS_MODE="none"; shift ;;
     --auto-https)   HTTPS_MODE="auto"; shift ;;
     --no-agentos-name) NO_AGENTOS_NAME=1; shift ;;
+    --name)         NAME_ALIAS="${2:?--name needs a value}"; shift 2 ;;
     --agentos-name-invite) AGENTOS_NAME_INVITE="${2:?--agentos-name-invite needs a value}"; shift 2 ;;
     --docker)       INSTALL_MODE="docker"; shift ;;
     --no-docker)    INSTALL_MODE="systemd"; shift ;;
@@ -1050,7 +1093,7 @@ while [ $# -gt 0 ]; do
     -y|--yes)       ASSUME_YES=1; shift ;;
     # Line range = the whole header block above (ends one line before
     # `set -euo pipefail`). Grow the header, grow this range, or --help truncates.
-    -h|--help)      sed -n '2,156p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help)      sed -n '2,159p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *)              die "unknown option: $1 (try --help)" ;;
   esac
 done
@@ -1086,6 +1129,7 @@ fi
 if [ -n "${AGENTOS_PRINT_AUTO_HTTPS:-}" ]; then
   if auto_https_applies "${AGENTOS_AUTO_EXISTING:-0}"; then
     HTTPS_MODE="auto"   # what the install paths do once auto_https_applies holds
+    settle_name_alias "${AGENTOS_AUTO_EXISTING:-0}"
     if agentos_name_applies "${AGENTOS_AUTO_EXISTING:-0}"; then
       printf 'mode=name domain= auto=name\n'
       exit 0
@@ -1093,6 +1137,7 @@ if [ -n "${AGENTOS_PRINT_AUTO_HTTPS:-}" ]; then
     auto_https_pick
     printf 'mode=%s domain=%s auto=%s\n' "$HTTPS_MODE" "${DOMAIN:-}" "$AUTO_HTTPS"
   else
+    settle_name_alias "${AGENTOS_AUTO_EXISTING:-0}"
     printf 'mode=%s domain=%s auto=off\n' "${HTTPS_MODE:-unset}" "${DOMAIN:-}"
   fi
   exit 0
@@ -4462,6 +4507,7 @@ if [ "$INSTALL_MODE" = "systemd" ]; then
     fi
   fi
   [ "$HTTPS_MODE" = "caddy" ] && [ -z "$DOMAIN" ] && die "--domain needs a hostname."
+  settle_name_alias "$AUTO_HTTPS_HAD_TOKEN"
 
   install_systemd
 
@@ -4698,6 +4744,8 @@ if [ -z "$HTTPS_MODE" ]; then
     esac
   fi
 fi
+
+settle_name_alias 0
 
 # ─── 4. domain preflight (grabla #7: fail here, not after boot) ─────────────
 
