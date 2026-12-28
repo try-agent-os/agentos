@@ -1,0 +1,167 @@
+# macOS smoke of a published release: the archive people download, installed the
+# way people install it, on a real Mac without Docker. Runs on every release;
+# its result is this workflow's own, so a red one never holds the Linux release.
+# A release WITHOUT the darwin-arm64 archive is red here as well.
+# Source: scripts/dist-repo/macos-smoke.yml of the build repository.
+#
+# macos-26 and macos-15 are standard GitHub-hosted runners (arm64), free for
+# public repositories; one job on each covers two macOS versions. A job that got
+# no runner in 15 minutes ends as failed: re-run it. Never switch to a "larger" runner (*-large, *-xlarge): those are
+# billed even here.
+name: macOS smoke
+run-name: macOS smoke ${{ inputs.tag || github.event.release.tag_name }}
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release to check (vX.Y.Z)
+        required: true
+      from:
+        description: Release to upgrade from (default - the newest older one that has a macOS build)
+        required: false
+permissions:
+  contents: read
+concurrency:
+  group: macos-smoke-${{ inputs.tag || github.event.release.tag_name }}
+env:
+  TAG: ${{ inputs.tag || github.event.release.tag_name }}
+  FROM: ${{ inputs.from }}
+  GH_TOKEN: ${{ github.token }}
+  AGENTOS: /Users/runner/.agentos/bin/agentos
+  LABEL: com.agentos.agentos
+jobs:
+  plan:
+    name: The release has a macOS build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      from: ${{ steps.p.outputs.from }}
+    steps:
+      - name: Read the release
+        id: p
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::not a release tag: $TAG"; exit 1; }
+          has() { gh release download "$1" -R "$GITHUB_REPOSITORY" -p stable.json -O - 2>/dev/null | jq -e '.tarballs["darwin-arm64"].tarball' >/dev/null; }
+          if ! has "$TAG"; then
+            echo "::error title=No macOS build::$TAG was published without agentos-core-$TAG-darwin-arm64.tar.zst"
+            exit 1
+          fi
+          from="$FROM"
+          if [ -z "$from" ]; then
+            older="$(gh release list -R "$GITHUB_REPOSITORY" -L 40 --exclude-drafts --exclude-pre-releases --json tagName --jq '.[].tagName' \
+              | { cat; echo "$TAG"; } | sort -uV | awk -v t="$TAG" '$0 == t { exit } { print }' | tail -5 | sort -rV)"
+            for t in $older; do if has "$t"; then from="$t"; break; fi; done
+          fi
+          [ -n "$from" ] || echo "::notice::$TAG is the first release with a macOS build, there is nothing to upgrade from"
+          echo "from=$from" | tee -a "$GITHUB_OUTPUT"
+
+  install:
+    name: Install, launchd, healthz, kill
+    needs: plan
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - &host
+        name: The Mac
+        run: |
+          sw_vers; uname -m; /bin/bash --version | head -1
+          command -v docker || echo "docker: not installed"
+      - &installer
+        name: Fetch install.sh
+        run: |
+          # The release opens a pull request with its installer right after it is
+          # published; until that is merged the branch has the matching copy.
+          [ "$GITHUB_EVENT_NAME" != release ] || sleep 90
+          raw="https://raw.githubusercontent.com/$GITHUB_REPOSITORY"
+          curl -fsSL "$raw/release-sync/$TAG/install.sh" -o install.sh 2>/dev/null \
+            && echo "installer: branch release-sync/$TAG" \
+            || { curl -fsSL "$raw/main/install.sh" -o install.sh; echo "installer: main"; }
+          shasum -a 256 install.sh
+      - name: Install the published archive
+        run: /bin/bash install.sh --version "$TAG" --no-telegram --yes
+      - name: Node is up under launchd, /healthz answers
+        run: |
+          set -euo pipefail
+          launchctl print "gui/$(id -u)/$LABEL" | grep -E '^\s*(state|pid|path) ='
+          curl -fsS http://127.0.0.1:8787/healthz; echo
+          "$AGENTOS" status
+          [ "$("$AGENTOS" version)" = "$TAG" ]
+      - name: SQLite native module loads and reads the node's database
+        run: |
+          cd ~/.agentos/current
+          ~/.agentos/node/bin/node -e '
+            const D = require("better-sqlite3");
+            const d = new D(process.env.HOME + "/.agentos/data/messages.db", { readonly: true });
+            const v = d.prepare("select sqlite_version() v").get().v;
+            const n = d.prepare("select count(*) n from sqlite_master where type = ?").get("table").n;
+            console.log(`better-sqlite3 loaded on ${process.platform}-${process.arch}: SQLite ${v}, ${n} tables in messages.db`);
+            if (!n) process.exit(1);'
+      - name: launchd brings the node back after a kill
+        run: |
+          set -euo pipefail
+          pid() { launchctl print "gui/$(id -u)/$LABEL" | awk '$1 == "pid" { print $3; exit }'; }
+          old="$(pid)"; echo "node pid before: $old"
+          kill -9 "$old"
+          for i in $(seq 1 60); do
+            new="$(pid || true)"
+            if [ -n "$new" ] && [ "$new" != "$old" ] && curl -fsS -m 3 http://127.0.0.1:8787/healthz; then
+              echo; echo "node pid after kill -9: $new, /healthz answers again"; exit 0
+            fi
+            sleep 3
+          done
+          echo "::error::launchd did not bring the node back"; exit 1
+      - name: Update check, stop, start, a second install run
+        run: |
+          set -euo pipefail
+          "$AGENTOS" autoupdate --check
+          "$AGENTOS" stop
+          if curl -fsS -m 3 http://127.0.0.1:8787/healthz; then echo "::error::still answering after stop"; exit 1; fi
+          "$AGENTOS" start
+          /bin/bash install.sh --no-telegram --yes
+          [ "$("$AGENTOS" version)" = "$TAG" ]
+      - name: Uninstall leaves no agent behind
+        run: |
+          "$AGENTOS" uninstall
+          if launchctl list | grep com.agentos; then echo "::error::an agent is still loaded"; exit 1; fi
+          [ -d ~/.agentos/data ]
+      - &logs
+        name: Node log
+        if: failure()
+        run: tail -n 200 ~/Library/Logs/agentos/*.log
+
+  upgrade:
+    name: Upgrade and rollback
+    needs: plan
+    if: needs.plan.outputs.from != ''
+    runs-on: macos-15
+    timeout-minutes: 40
+    env:
+      FROM: ${{ needs.plan.outputs.from }}
+    steps:
+      - *host
+      - *installer
+      - name: Install the previous release
+        run: |
+          /bin/bash install.sh --version "$FROM" --no-telegram --yes
+          [ "$("$AGENTOS" version)" = "$FROM" ]
+          echo kept > ~/.agentos/data/smoke-marker
+      - name: agentos upgrade
+        run: |
+          set -euo pipefail
+          "$AGENTOS" upgrade --to "$TAG"
+          [ "$("$AGENTOS" version)" = "$TAG" ]
+          curl -fsS http://127.0.0.1:8787/healthz; echo
+          "$AGENTOS" status
+          echo later > ~/.agentos/data/smoke-marker
+      - name: agentos rollback
+        run: |
+          set -euo pipefail
+          "$AGENTOS" rollback
+          [ "$("$AGENTOS" version)" = "$FROM" ]
+          curl -fsS http://127.0.0.1:8787/healthz; echo
+          "$AGENTOS" status
+          grep -qx kept ~/.agentos/data/smoke-marker   # data went back with the code
+      - *logs
