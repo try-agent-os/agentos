@@ -5953,11 +5953,13 @@ agentos — operate an AgentOS Core node
                               node and the top routines (`agentos ctl budget`).
   gh [--class c] -- <args>    gh under the request budget: permit -> gh ->
                               observe; exit 75 when denied, else gh's own code
-  domain status | register --invite <code> | caddyfile
-                              this node's AgentOS name: name, path
+  domain status | refresh | register --invite <code> | caddyfile
+                              this node's AgentOS name: name, alias, old names
+                              that redirect, public address, path
                               (direct/relay), relay, binding and certificate
-                              terms, the frpc tunnel, quota refusals. The same
-                              answer as `agentos ctl names`
+                              terms, the frpc tunnel, quota refusals. refresh
+                              asks the names service now, so a changed alias
+                              applies at once. The same as `agentos ctl names`
   md2quill [--body] [--notify]
                               Markdown on stdin -> ClickUp comment JSON on stdout:
                               the Quill ops array, or with --body the whole
