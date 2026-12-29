@@ -271,8 +271,12 @@ systemctl_bus() { # systemctl_bus <systemctl args…>
 
 # Mirrors scripts/agentos-upgrade.sh's uses_managed_postgres(): DATABASE_URL in
 # .env means the node runs against managed PostgreSQL, not the local SQLite
-# fallback — the /data volume this file otherwise backs up is not the source
-# of truth, and its backups are external to this CLI entirely.
+# fallback — the primary data and its backups are external to this CLI. Not all
+# state moves there, though: every context's work ledger (state.db — reminders,
+# routine schedule and run history, approvals, monitor claims) stays a local
+# SQLite file the provider's backup never sees. So an upgrade still copies the
+# local files (ClickUp 12418agqfqb); what this mode switches off is ROLLBACK,
+# because no local copy can take the managed schema back.
 uses_managed_postgres() {
   grep -qE '^DATABASE_URL=.+' "$AGENTOS_HOME/.env" 2>/dev/null
 }
@@ -284,10 +288,10 @@ uses_managed_postgres() {
 # at all. Say so and point at the real fix instead of pretending it is safe.
 docker_managed_postgres_warning() { # docker_managed_postgres_warning [prev-image]
   local prev="${1:-}"
-  warn "DATABASE_URL is set: there is no local backup to fall back to (managed"
-  warn "PostgreSQL backups are external), and the schema may already have migrated"
-  warn "past what an older image understands. A code-only rollback would hit the"
-  warn "boot guard (database ahead of image) and fail to start."
+  warn "DATABASE_URL is set: the local backup holds only this host's SQLite files"
+  warn "(managed PostgreSQL backups are external), and the schema may already have"
+  warn "migrated past what an older image understands. A code-only rollback would"
+  warn "hit the boot guard (database ahead of image) and fail to start."
   warn "Roll back the DATABASE from your managed-PostgreSQL provider's backup to a"
   warn "point before this upgrade${prev:+, then bring back $prev}."
   warn "To force an old image onto the migrated schema anyway (accepting the risk),"
@@ -297,8 +301,9 @@ docker_managed_postgres_warning() { # docker_managed_postgres_warning [prev-imag
 # Pre-flight restore point + LOUD no-rollback notice for managed-PostgreSQL
 # nodes, printed at UPGRADE TIME (both modes call this before flipping current).
 #
-# On a managed-PG node the local SQLite backup is a no-op and BOTH rollback
-# paths — `agentos rollback` and the health-gated auto-rollback inside
+# On a managed-PG node the local backup covers only the local files (its path is
+# added to the marker as local_snapshot=, record_upgrade_snapshot) and BOTH
+# rollback paths — `agentos rollback` and the health-gated auto-rollback inside
 # `agentos upgrade` — are refused: migrations are forward-only and the schema
 # boot-guard (apps/api/src/core/db/schema-guard.ts) will not start old code
 # against a database a newer release already migrated. The only real recovery
@@ -335,6 +340,19 @@ managed_pg_restore_point() { # managed_pg_restore_point <prev> <target>
   echo -e "${RED}${BOLD}  │${NC} Runbook: ${DIM}docs/runbooks/managed-pg-recovery.md${NC}"
   echo -e "${RED}${BOLD}  └─────────────────────────────────────────────────────────────────${NC}"
   echo
+}
+
+# record_upgrade_snapshot <path> — remember the copy this upgrade just took.
+# .last-upgrade is what `agentos rollback` restores from, so a managed-PG node
+# must never get one: its copy goes into the restore-point marker, for a human
+# following docs/runbooks/managed-pg-recovery.md. Nothing to record is not an error.
+record_upgrade_snapshot() {
+  [ -n "${1:-}" ] || return 0
+  if uses_managed_postgres; then
+    printf 'local_snapshot=%s\n' "$1" >> "$BACKUP_DIR/managed-restore-point"
+  else
+    printf '%s\n' "$1" > "$BACKUP_DIR/.last-upgrade"
+  fi
 }
 
 # Idempotent AGENTOS_IMAGE= rewrite in .env; drops the sed -i.bak leftover on
@@ -1931,8 +1949,8 @@ ensure_signal_dirs() { # ensure_signal_dirs <docker|systemd>
 # /data (messages.db + its WAL sidecars + .aop state) and tars it out while the
 # node is STOPPED, so the copy is consistent and not a torn read of a live
 # SQLite. AGENTOS_KEEP_BACKUPS (default 5) prunes the oldest archives. Under
-# managed PostgreSQL (DATABASE_URL set) this is a deliberate no-op — see
-# uses_managed_postgres() above.
+# managed PostgreSQL (DATABASE_URL set) the volume is copied the same way, but
+# never becomes a rollback target — see uses_managed_postgres() above.
 #
 # Rollback pairing (same contract as systemd mode below): every archive
 # carries a ".image" sidecar recording the image its DATA belongs to, and
@@ -1962,11 +1980,7 @@ docker_prune_backups() { # AGENTOS_KEEP_BACKUPS (default 5) — never removes th
   done
 }
 
-docker_backup_sqlite() { # stop → tar /data out → prune; prints the archive path last (nothing if managed Postgres)
-  if uses_managed_postgres; then
-    warn "DATABASE_URL is set: skipping local SQLite backup (managed PostgreSQL backups are external)." >&2
-    return 0
-  fi
+docker_backup_sqlite() { # stop → tar /data out → prune; prints the archive path last. Same with managed Postgres: the volume holds the contexts' local state.db files
   mkdir -p "$BACKUP_DIR"
   local stamp out vol image
   stamp="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -1977,7 +1991,10 @@ docker_backup_sqlite() { # stop → tar /data out → prune; prints the archive 
   ( cd "$AGENTOS_HOME" && docker compose -f "$COMPOSE_FILE" stop node ) >/dev/null 2>&1 || true
   docker run --rm -v "$vol":/data:ro -v "$BACKUP_DIR":/backup alpine:3 \
     tar czf "/backup/$(basename "$out")" -C /data . \
-    || die "backup FAILED — refusing to continue with a node whose data we cannot restore."
+    || { rm -f "$out"
+         # Nothing was replaced: the image that was running goes back up.
+         ( cd "$AGENTOS_HOME" && docker compose -f "$COMPOSE_FILE" up -d ) >/dev/null 2>&1 || true
+         die "backup FAILED — refusing to continue with a node whose data we cannot restore."; }
   # sidecar records the image the DATA belongs to (pre-upgrade), same idea as
   # agentos-upgrade.sh's ".ref" file recording the pre-upgrade git commit.
   [ -n "$image" ] && printf '%s\n' "$image" > "${out%.tar.gz}.image"
@@ -2060,7 +2077,7 @@ docker_upgrade() { # docker_upgrade [tag] [image-ref]  — empty tag = latest st
   snap_started="$stop_epoch"
   snap="$(docker_backup_sqlite | tail -1)"   # consistent copy: the node is stopped
   snap_seconds=$(( $(date +%s) - snap_started ))
-  [ -n "$snap" ] && echo "$snap" > "$BACKUP_DIR/.last-upgrade"   # pairs archive + pre-upgrade image (its .image sidecar), before the flip
+  record_upgrade_snapshot "$snap"   # pairs archive + pre-upgrade image (its .image sidecar), before the flip
   docker_set_image "$image"
   # BEFORE any `up`: the compose file this node runs may already carry the two
   # signal bind-mounts (a previous upgrade's docker_refresh_profiles installed
@@ -2139,10 +2156,10 @@ docker_backup() { # manual, standalone backup — leaves the node running afterw
 #
 # Bare-metal self-host is SQLite-only by design: there is no volume to tar
 # (docker mode's approach), so this backs up the SQLite files directly under
-# a timestamped directory in $BACKUP_DIR and prunes old ones. Managed
-# PostgreSQL (DATABASE_URL set) is the same deliberate no-op as
-# uses_managed_postgres()/docker_managed_postgres_warning() describe for
-# docker mode above — reused here rather than duplicated.
+# a timestamped directory in $BACKUP_DIR and prunes old ones. With managed
+# PostgreSQL (DATABASE_URL set) the snapshot holds the local SQLite databases
+# only (snapshot_plan_databases) and is never a rollback target — see
+# uses_managed_postgres()/docker_managed_postgres_warning() above.
 #
 # Rollback pairing: a data snapshot and the code tag it was taken next to
 # must never come apart. Every snapshot dir carries its OWN tag in a
@@ -2478,12 +2495,19 @@ snapshot_glob_quote() { # snapshot_glob_quote <path> — escape find -path glob 
 #            out and refetched from its remote on restore (12418agg7zh)
 # Empty list when <data-dir> is missing. Never fails on a git problem — that
 # tree is copied whole instead.
+#
+# Under managed PostgreSQL the list is the local SQLite databases alone
+# (snapshot_plan_databases).
 snapshot_plan() {
   local data="$1" plan="$2" item name w common rel n=0 accepted p
   local -a prune=() items=() linked=()
   mkdir -p "$plan/deleted"
   : > "$plan/list"; : > "$plan/trees"
   [ -d "$data" ] || return 0
+  if uses_managed_postgres; then
+    snapshot_plan_databases "$data" > "$plan/list"
+    return 0
+  fi
   for item in $SNAPSHOT_ITEMS; do
     { [ -e "$data/$item" ] || [ -L "$data/$item" ]; } && items+=("$item")
   done
@@ -2541,6 +2565,45 @@ snapshot_plan() {
     rm -f "$plan/tree.all"
   fi
   return 0
+}
+
+# snapshot_plan_databases <data> — NUL list, relative to <data>, of the local
+# SQLite databases a managed-PostgreSQL node still writes, with their sidecars
+# and parent directories (ClickUp 12418agqfqb). The places are those the core
+# resolves a context's state.db to (resolveContextStatePath, adoptLegacyPaths):
+# state/<slug>.state.db, contexts/<id>/state.db and <checkout>/.agentos/state.db;
+# plus messages.db and the search sidecar. Not the checkouts themselves: this
+# copy is never rolled back automatically, and every path in it is outage.
+#
+# data/ is agent-writable and root does the copy: a database reached through a
+# symlink is refused, or a planted link would copy a file of root's choosing.
+snapshot_plan_databases() {
+  local data="$1" root f s dir seen=$'\n'
+  root="$(cd "$data" 2>/dev/null && pwd -P)" || return 0
+  (
+    cd "$root" || exit 0
+    for f in messages.db search.db state.db state/*.db contexts/*/state.db \
+             .agentos/state.db */.agentos/state.db contexts/*/*/.agentos/state.db; do
+      case "$f" in contexts/*/orphan-*) continue ;; esac
+      [ -f "$f" ] || continue
+      dir=""; case "$f" in */*) dir="${f%/*}" ;; esac
+      if [ -L "$f" ] || [ "$(cd "./$dir" && pwd -P)" != "$root${dir:+/$dir}" ]; then
+        warn "snapshot: $f is reached through a symlink and is NOT copied" >&2
+        continue
+      fi
+      # Parents first, once each: the copy recreates them with their own modes.
+      s=""
+      while [ -n "$dir" ]; do
+        s="$s${s:+/}${dir%%/*}"
+        case "$seen" in *$'\n'"$s"$'\n'*) ;; *) seen="$seen$s"$'\n'; printf '%s\0' "$s" ;; esac
+        case "$dir" in */*) dir="${dir#*/}" ;; *) dir="" ;; esac
+      done
+      for s in "" -wal -shm -journal; do
+        [ -f "$f$s" ] && [ ! -L "$f$s" ] && printf '%s\0' "$f$s"
+      done
+    done
+    exit 0
+  )
 }
 
 # snapshot_build_skips <data> <item...> — fills the caller's `built` array
@@ -3288,19 +3351,22 @@ snapshot_sqlite_copy() {
   return 0
 }
 
-systemd_backup_sqlite() { # systemd_backup_sqlite <label> — <label> is the code tag this snapshot belongs next to. Prints the new dir's path on stdout (nothing if managed Postgres). Never touches .last-upgrade — callers decide that.
-  if uses_managed_postgres; then
-    warn "DATABASE_URL is set: skipping local SQLite backup (managed PostgreSQL backups are external)." >&2
-    return 0
-  fi
+systemd_backup_sqlite() { # systemd_backup_sqlite <label> — <label> is the code tag this snapshot belongs next to. Prints the new dir's path on stdout (nothing if managed Postgres and no local database). Never touches .last-upgrade — callers decide that.
   local label="${1:?systemd_backup_sqlite needs a label}"
-  local ts dest
+  local ts dest newest=""
+  if uses_managed_postgres; then
+    info "DATABASE_URL is set: copying the local SQLite databases only (managed PostgreSQL backups are external)" >&2
+    # No .last-upgrade pins the previous copy in this mode, and the prune below
+    # runs before the new one exists: a failed copy must not leave none.
+    newest="$(find "$BACKUP_DIR" -mindepth 1 -maxdepth 1 -type d -name '[0-9]*T[0-9]*Z-*' 2>/dev/null | LC_ALL=C sort | tail -1)" || newest=""
+  fi
   ts="$(date -u +%Y%m%dT%H%M%SZ)"
   dest="$BACKUP_DIR/${ts}-${label}"
   # Make room first: keep-1 old snapshots plus the one about to be copied, so
   # the disk never holds keep+1 of them, not even for the length of the copy.
-  systemd_prune_backups 1
-  systemd_prune_orphans
+  systemd_prune_backups 1 "$newest"
+  # Checkouts are not in a managed-PG copy, so there is nothing to slim down.
+  uses_managed_postgres || systemd_prune_orphans
   # What is copied: the SQLite files; .aop/ — the agent run-state (in-flight
   # run dirs, cursors), which docker mode captures by tarring the whole /data
   # volume, so bare metal must snapshot it too or a rollback would strand the
@@ -3321,6 +3387,11 @@ systemd_backup_sqlite() { # systemd_backup_sqlite <label> — <label> is the cod
   while :; do
     mkdir -p "$dest/$SNAPSHOT_MANIFEST"
     snapshot_plan "$AGENTOS_HOME/data" "$dest/$SNAPSHOT_MANIFEST"
+    if uses_managed_postgres && [ ! -s "$dest/$SNAPSHOT_MANIFEST/list" ]; then
+      rm -rf "${dest:?}"
+      warn "no local SQLite database under $AGENTOS_HOME/data: nothing to copy" >&2
+      return 0
+    fi
     snapshot_copy "$AGENTOS_HOME/data" "$dest" && break
     if [ "$attempt" -ge "$attempts" ]; then
       # An incomplete snapshot named like a complete one is a trap for the
@@ -3400,6 +3471,11 @@ systemd_prune_backups() { # systemd_prune_backups [reserve] [protect-dir...] —
   local -a protect=() autos=() kept=()
   local p d b slots kb total=0
   [ -f "$BACKUP_DIR/.last-upgrade" ] && p="$(basename "$(cat "$BACKUP_DIR/.last-upgrade" 2>/dev/null || true)")" && [ -n "$p" ] && protect+=("$p")
+  # The managed-PG counterpart: the copy a manual recovery needs (runbook).
+  if uses_managed_postgres; then
+    p="$(sed -n 's/^local_snapshot=//p' "$BACKUP_DIR/managed-restore-point" 2>/dev/null | tail -1)" || p=""
+    [ -n "$p" ] && protect+=("$(basename "$p")")
+  fi
   for p in "$@"; do [ -n "$p" ] && protect+=("$(basename "$p")"); done
   _spb_protected() { local x; for x in "${protect[@]+"${protect[@]}"}"; do [ "$x" = "$1" ] && return 0; done; return 1; }
   # Only AUTO snapshots are subject to retention. systemd_backup_sqlite names
@@ -3698,8 +3774,8 @@ prune_versions() { # keep current + AGENTOS_KEEP_VERSIONS (default 1) previous v
     [ -n "$src" ] && [ -f "$src/version" ] && last_upgrade_ver="$(cat "$src/version" 2>/dev/null || true)"
   fi
   # The .last-upgrade protection exists to keep the DATABASE rollback target's
-  # version tree. Under managed PostgreSQL no local snapshot is ever taken
-  # (systemd_backup_sqlite is a deliberate no-op), so .last-upgrade NEVER
+  # version tree. Under managed PostgreSQL a snapshot is never a rollback target
+  # (record_upgrade_snapshot writes no pointer), so .last-upgrade NEVER
   # advances past the last SQLite-era snapshot — it freezes, and this protection
   # would then pin that one ancient version dir on disk forever (observed on a
   # managed-PG node: a v2.24.0 tree stranded across every later upgrade). And
@@ -4144,7 +4220,7 @@ systemd_upgrade() { # systemd_upgrade [tag]  — empty tag = latest stable
   snap="$(systemd_backup_sqlite "$prev" | tail -1)"
   [ "$snap" != "$SNAPSHOT_FAILED_MARK" ] || systemd_upgrade_snapshot_abort "$prev" "$tag" "$stop_epoch"
   snap_seconds=$(( $(date +%s) - snap_started ))
-  [ -n "$snap" ] && echo "$snap" > "$BACKUP_DIR/.last-upgrade"   # pairs snapshot + code tag atomically, before the swap
+  record_upgrade_snapshot "$snap"   # pairs snapshot + code tag atomically, before the swap
   if [ -n "$RECOVERY_EPISODE" ] && [ -n "$snap" ]; then
     recovery_episode_prepared "$snap" || { RECOVERY_EPISODE=""; warn "could not record the snapshot in the recovery episode"; }
     [ -z "$RECOVERY_EPISODE" ] || recovery_phase trial
@@ -4497,6 +4573,7 @@ systemd_backup() { # manual, standalone backup — leaves the unit running after
     journalctl -u "$AGENTOS_SERVICE" -n 30 --no-pager || true
     die "node did not come back healthy after the backup stop/start cycle."
   fi
+  [ "$out" != "$SNAPSHOT_FAILED_MARK" ] || die "backup FAILED: no snapshot was taken (see above); the node is running again"
   if [ -n "$out" ]; then
     ok "backup: $out"
   else
