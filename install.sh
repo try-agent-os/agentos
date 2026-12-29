@@ -355,7 +355,7 @@ HELP
   if [ ! -x "$mac_root/node/bin/claude" ]; then
     mac_say "Claude Code CLI"
     PATH="$mac_root/node/bin:$PATH" "$mac_root/node/bin/node" "$mac_root/node/bin/npm" install -g \
-      --no-fund --no-audit --loglevel=error --prefix "$mac_root/node" "@anthropic-ai/claude-code@2.1.354"
+      --no-fund --no-audit --loglevel=error --prefix "$mac_root/node" "@anthropic-ai/claude-code@2.1.358"
   fi
   mac_ok "claude $("$mac_root/node/bin/claude" --version 2>/dev/null || echo 'is installed, but did not start')"
 
@@ -4099,7 +4099,7 @@ install_systemd() {
   # its bin dir on PATH for any child `node` processes npm spawns.
   $SUDO env PATH="$INSTALL_DIR/node/bin:$PATH" \
     "$INSTALL_DIR/node/bin/node" "$INSTALL_DIR/node/bin/npm" \
-    install -g --prefix "$INSTALL_DIR/node" "@anthropic-ai/claude-code@2.1.354"
+    install -g --prefix "$INSTALL_DIR/node" "@anthropic-ai/claude-code@2.1.358"
 
   step "Config + unit"
   # Snapshot what a RUNNING node booted with, before this run rewrites any of
