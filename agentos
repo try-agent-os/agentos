@@ -1696,7 +1696,7 @@ docker_refresh_profiles() { # docker_refresh_profiles <new-image> [prev-image]
   # scripts above source resolves as "<their own dir>/lib/node-activity.sh", so it
   # must land under $AGENTOS_HOME/lib/ — hence the mkdir. Leave it out and a node
   # refreshes a CLI that then cannot see owner activity at all.
-  for f in agentos agentos-autoupdate.sh lib/node-activity.sh lib/upgrade-chain.sh lib/fleet-op.sh lib/failed-list.sh lib/rollout.sh lib/md2quill.mjs; do
+  for f in agentos agentos-autoupdate.sh agentos-plugins.sh agentos-plugin.sh lib/node-activity.sh lib/upgrade-chain.sh lib/fleet-op.sh lib/failed-list.sh lib/rollout.sh lib/md2quill.mjs; do
     [ -f "$stage/$f" ] || continue
     if [ -f "$AGENTOS_HOME/$f" ] && cmp -s "$stage/$f" "$AGENTOS_HOME/$f"; then
       continue   # already current — no needless churn
@@ -5326,14 +5326,57 @@ cmd_autoupdate() {
 # go to the runtime tool; new/validate/list and a bare-dir `add` stay on the
 # authoring tool, so both surfaces coexist without ambiguity. See
 # docs/plugin-authoring.md.
+# plugin_env_default — point the runtime tool at THIS node (12418agj9pm). On its
+# own it knows neither the node's context repo nor its vault: it asked for --repo
+# on every install and wrote secrets to <install>/.aop, which a node whose .env
+# sets AOP_STATE_DIR never reads. The caller's environment wins, then --repo.
+plugin_env_default() {
+  export AGENTOS_DIR="$AGENTOS_HOME" AGENTOS_SERVICE
+  [ "$(detect_mode)" = systemd ] || return 0
+  ctl_env_default AGENTOS_PLUGINS_DIR
+  if [ -z "${AGENTOS_VAULT_DIR:-}" ]; then
+    AGENTOS_VAULT_DIR="$(dotenv_val AOP_STATE_DIR)"
+    if [ -n "$AGENTOS_VAULT_DIR" ]; then export AGENTOS_VAULT_DIR; else unset AGENTOS_VAULT_DIR; fi
+  fi
+  if [ -z "${AGENTOS_CONTEXT_REPO:-}" ] && [ ! -f "$AGENTOS_HOME/context-repo" ]; then
+    local repo; repo="$(dotenv_val AGENTOS_REPO_DIR)"
+    repo="${repo:-$(node_data_dir)/context-repo}"
+    if [ -d "$repo" ]; then export AGENTOS_CONTEXT_REPO="$repo"; fi
+  fi
+  return 0
+}
+# plugin_exec <tool> <args...> — run a tool that WRITES into the node (its vault,
+# plugins dir, context repo) and end the CLI with its code. Under `sudo` the tool
+# runs as the service account: a vault file replaced by root is 0600 root, the
+# core reads it as an EMPTY vault, and its next write drops every stored secret.
+# Only the restart needs root, so the tool hands it back by exit code.
+plugin_exec() {
+  if [ "$(detect_mode)" != systemd ] || [ "$(id -u)" != 0 ]; then exec "$@"; fi
+  local uid home rc=0
+  uid="$(id -u "$AGENTOS_ACCOUNT" 2>/dev/null)" \
+    || die "no unix account '$AGENTOS_ACCOUNT' on this host — nothing was changed (set AGENTOS_USER to the account the node runs as)"
+  [ "$uid" != 0 ] || exec "$@"
+  command -v runuser >/dev/null 2>&1 \
+    || die "runuser is required to act as '$AGENTOS_ACCOUNT' — nothing was changed (or run this as that account)"
+  home="$(getent passwd "$AGENTOS_ACCOUNT" 2>/dev/null | cut -d: -f6 || true)"
+  # root's own HOME, XDG and TMPDIR are closed to the account.
+  runuser -u "$AGENTOS_ACCOUNT" -- env -u XDG_CONFIG_HOME -u XDG_CACHE_HOME -u TMPDIR \
+    HOME="${home:-/nonexistent}" AGENTOS_PLUGIN_DEFER_RESTART=1 "$@" || rc=$?
+  case "$rc" in
+    90) exec "$1" restart ;;
+    91) exec "$1" restart --force ;;
+  esac
+  exit "$rc"
+}
 cmd_plugin() {
+  plugin_env_default
   local here; here="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
   local runtime="$here/agentos-plugins.sh" authoring="$here/agentos-plugin.sh"
   local sub="${1:-}"
   case "$sub" in
     ls|rm|enable|disable|secret|update|slot)
       [ -x "$runtime" ] || die "plugin runtime tool not found at $runtime"
-      exec "$runtime" "$@" ;;
+      plugin_exec "$runtime" "$@" ;;
     add)
       # A runtime source (npm:/git:/path:) among the args ⇒ runtime install;
       # otherwise the authoring `add <dir> --repo` copy.
@@ -5341,11 +5384,11 @@ cmd_plugin() {
       for a in "$@"; do
         case "$a" in npm:*|git:*|path:*)
           [ -x "$runtime" ] || die "plugin runtime tool not found at $runtime"
-          exec "$runtime" "$@" ;;
+          plugin_exec "$runtime" "$@" ;;
         esac
       done
       [ -x "$authoring" ] || die "plugin tool not found at $authoring"
-      exec "$authoring" "$@" ;;
+      plugin_exec "$authoring" "$@" ;;
     *)
       [ -x "$authoring" ] || die "plugin tool not found at $authoring"
       exec "$authoring" "$@" ;;
