@@ -2442,7 +2442,9 @@ SNAPSHOT_ORPHAN_GLOB="contexts/*/orphan-*"
 # checkout/src/orphan-sweeper/, a worktree .worktrees/orphan-fix) — which the
 # rollback does NOT set aside, so it would be lost. Pin it to depth 2.
 SNAPSHOT_ORPHAN_FIND=( \( -path "$SNAPSHOT_ORPHAN_GLOB" ! -path 'contexts/*/*/*' \) )
-SNAPSHOT_ITEMS="messages.db messages.db-wal messages.db-shm search.db .aop contexts"
+# state/ holds the ledger of every context that has no path of its own
+# (resolveContextStatePath: state/<slug>.state.db), WAL included (12418agqgyv).
+SNAPSHOT_ITEMS="messages.db messages.db-wal messages.db-shm search.db .aop contexts state"
 # Inside a snapshot dir: the list of rehydratable trees and their deletions.
 # Never copied back into data/ (systemd_restore_sqlite removes it there).
 SNAPSHOT_MANIFEST=".agentos-snapshot"
@@ -3367,7 +3369,7 @@ systemd_backup_sqlite() { # systemd_backup_sqlite <label> — <label> is the cod
   systemd_prune_backups 1 "$newest"
   # Checkouts are not in a managed-PG copy, so there is nothing to slim down.
   uses_managed_postgres || systemd_prune_orphans
-  # What is copied: the SQLite files; .aop/ — the agent run-state (in-flight
+  # What is copied: the SQLite files, state/ among them; .aop/ — the agent run-state (in-flight
   # run dirs, cursors), which docker mode captures by tarring the whole /data
   # volume, so bare metal must snapshot it too or a rollback would strand the
   # node with mismatched runs; and contexts/ — every per-context ledger and
@@ -3707,6 +3709,13 @@ systemd_restore_sqlite_try() {
   rm -rf "$mkeep"
   systemd_restore_keep_module_objects "$src" "$AGENTOS_HOME/data" "$mkeep"
   rm -rf "$AGENTOS_HOME/data/.aop" "$AGENTOS_HOME/data/contexts"
+  # state/ is replaced wholesale too, or the failed release's WAL would be
+  # replayed onto the restored ledger. Only when the snapshot has one: a
+  # snapshot taken before 12418agqgyv never copied state/, and wiping it then
+  # would destroy the only copy there is.
+  if [ -e "$src/state" ] || [ -L "$src/state" ]; then
+    rm -rf "$AGENTOS_HOME/data/state"
+  fi
   # A database file restored next to the live one's WAL is NOT restored: SQLite
   # replays the leftover <db>-wal into the snapshot on the next open. A release
   # that is killed while unhealthy leaves exactly that WAL behind, holding its
