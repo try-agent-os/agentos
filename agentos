@@ -3424,7 +3424,8 @@ systemd_prune_orphans() { # AGENTOS_ORPHAN_KEEP_DAYS (default 14, 0 = never) —
   case "$days" in ''|*[!0-9]*) days=14 ;; esac
   for d in "$AGENTOS_HOME"/data/$SNAPSHOT_ORPHAN_GLOB; do
     [ -d "$d" ] && [ ! -L "$d" ] || continue
-    kb="$(du -sk "$d" 2>/dev/null | awk '{print $1}')"
+    # `|| true`: see the du note in systemd_prune_backups.
+    kb="$(du -sk "$d" 2>/dev/null | awk '{print $1}')" || true
     # Age is the NEWEST entry anywhere in the tree, not the top dir's mtime:
     # an edit deep inside does not touch the top dir. Any entry not older than
     # the limit (or a find error) keeps the checkout.
@@ -3506,8 +3507,12 @@ systemd_prune_backups() { # systemd_prune_backups [reserve] [protect-dir...] —
   [ "$max_mb" -gt 0 ] || return 0
   # Size cap over what survived the count, oldest unprotected first.
   [ "${#kept[@]}" -gt 0 ] || return 0
+  # `|| true`: du exits 1 when a snapshot (or a file in it) is removed under it
+  # by a cleaner of the host, and pipefail + errexit would then end a healthy
+  # upgrade right here (hub, 2026-12-24, ClickUp 12418agq9yg). The size it did
+  # print is still used; a snapshot that is gone counts as 0.
   for b in "${kept[@]}"; do
-    kb="$(du -sk "$BACKUP_DIR/$b" 2>/dev/null | awk '{print $1}')"
+    kb="$(du -sk "$BACKUP_DIR/$b" 2>/dev/null | awk '{print $1}')" || true
     total=$(( total + ${kb:-0} ))
   done
   while IFS= read -r b; do
@@ -3516,7 +3521,7 @@ systemd_prune_backups() { # systemd_prune_backups [reserve] [protect-dir...] —
     # never takes it, whatever its size.
     [ "$b" = "${autos[0]}" ] && continue
     _spb_protected "$b" && continue
-    kb="$(du -sk "$BACKUP_DIR/$b" 2>/dev/null | awk '{print $1}')"
+    kb="$(du -sk "$BACKUP_DIR/$b" 2>/dev/null | awk '{print $1}')" || true
     rm -rf "${BACKUP_DIR:?}/$b" && total=$(( total - ${kb:-0} )) && info "pruned $b (${kb:-?} KB, snapshots over ${max_mb} MB)" >&2
   done < <(printf '%s\n' "${kept[@]}" | LC_ALL=C sort)
   [ $(( total / 1024 )) -le "$max_mb" ] \
@@ -4080,6 +4085,22 @@ release_exit_watch_restart() {
   EXIT_RESTART_FD=""
 }
 
+# post_upgrade_cleanup <what> <command...> — a cleanup step after the health gate
+# passed. Whatever it does (a non-zero exit, a die, an unbound variable), the
+# upgrade is already done: the failure is a warning, never the exit code of
+# `agentos upgrade` (ClickUp 12418agq9yg). The step runs in a subshell with its
+# own errexit instead of under `||`, which would switch errexit off inside it and
+# let a prune go on deleting after a failed check. Always 0.
+post_upgrade_cleanup() {
+  local what="$1" rc=0; shift
+  set +e
+  ( set -e; "$@" )
+  rc=$?
+  set -e
+  [ "$rc" = 0 ] || warn "$what failed (exit $rc) — the upgrade itself is healthy and stays; the next upgrade cleans up again"
+  return 0
+}
+
 systemd_upgrade() { # systemd_upgrade [tag]  — empty tag = latest stable
   local to="${1:-}" manifest tag tarball sha url prev tmp_dir snap started
   local stop_epoch snap_started snap_seconds start_epoch
@@ -4262,6 +4283,7 @@ systemd_upgrade() { # systemd_upgrade [tag]  — empty tag = latest stable
 
   if [ "$started" = 1 ] && wait_healthz "$AGENTOS_SERVICE" "$start_epoch"; then
     ok "upgraded: $prev → $tag"
+    UPGRADE_HEALTHY_TAG="$tag"
     # Measured at the first green healthz — the moment the owner can reach the
     # node again — and therefore BEFORE the best-effort reconciliation below,
     # which happens on a node that is already answering.
@@ -4287,11 +4309,11 @@ systemd_upgrade() { # systemd_upgrade [tag]  — empty tag = latest stable
     # Before the prune: a second instance sharing this install root moves onto
     # the new tree first, so its old one is free to go (agent-os#1882).
     restart_stale_siblings "$tag"
-    prune_versions
+    post_upgrade_cleanup "removing old release trees" prune_versions
     # The upgrade is healthy and .last-upgrade now names the snapshot taken
     # for it, so the one before is no rollback target any more: hold the
     # snapshot limit again now, not only at the next upgrade (12418aghy2v).
-    systemd_prune_backups 0
+    post_upgrade_cleanup "removing old snapshots" systemd_prune_backups 0
   else
     # Why the new release did not come up, when its boot guard said so — kept
     # before the rollback's own wait can overwrite it (12418agg9aw).
@@ -4951,9 +4973,21 @@ EOF
 # all: the unit's TimeoutStartSec, an OOM, an operator's Ctrl-C.
 UPGRADE_CHAIN_N=0; UPGRADE_CHAIN_TOTAL=0; UPGRADE_CHAIN_HOP=""; UPGRADE_FETCH_FAILED=0
 MANUAL_UPGRADE_FROM=""; MANUAL_UPGRADE_TO=""
+UPGRADE_HEALTHY_TAG=""   # the last release whose health gate passed in this run
 upgrade_abort_report() { # upgrade_abort_report [exit-status]  — default: $? at the call
   local rc="${1:-$?}"
   [ "$rc" = 0 ] && return 0
+  # The requested release passed its health gate; what failed came after it. No
+  # hop is missing and nothing was rolled back (ClickUp 12418agq9yg).
+  if [ -n "${MANUAL_UPGRADE_TO:-}" ] && [ "${UPGRADE_HEALTHY_TAG#v}" = "$MANUAL_UPGRADE_TO" ]; then
+    warn "v${MANUAL_UPGRADE_TO} is installed and passed its health gate; a step after it failed (exit $rc)"
+    if [ -n "${UPGRADE_SCHEMA_COMPAT_OVERRIDDEN:-}" ]; then
+      write_upgrade_result ok "$MANUAL_UPGRADE_FROM" "$MANUAL_UPGRADE_TO" "schema-compat-override" "$UPGRADE_SCHEMA_COMPAT_OVERRIDDEN"
+    else
+      write_upgrade_result ok "$MANUAL_UPGRADE_FROM" "$MANUAL_UPGRADE_TO" ""
+    fi
+    return 0
+  fi
   if [ "${UPGRADE_CHAIN_TOTAL:-0}" -gt 1 ]; then
     warn "hop ${UPGRADE_CHAIN_N}/${UPGRADE_CHAIN_TOTAL} (${UPGRADE_CHAIN_HOP}) did not complete — the chain stops here. The node is on the last release that came up healthy; nothing after ${UPGRADE_CHAIN_HOP} was attempted."
   fi
