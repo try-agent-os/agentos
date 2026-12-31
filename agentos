@@ -5499,6 +5499,8 @@ cmd_routines() {
 # the routine's declared write list in the environment — so a step can only
 # write what its file declares. From a shell here the caller is the owner and
 # may seed any key; every write is recorded in the state history either way.
+# Without --state-db a shell gets the state.db of the node's context, the one the
+# routines read; a node with several contexts refuses and lists them (12418agq90j).
 # Delegates to the compiled Node CLI (core/routines/state-cli.js), exactly like
 # `agentos routines`.
 #
