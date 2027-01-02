@@ -2927,6 +2927,8 @@ snapshot_input() {
   local plan entries kb
   plan="$(mktemp -d 2>/dev/null)" || return 0
   snapshot_plan "$AGENTOS_HOME/data" "$plan" 2>/dev/null || true
+  # What is already copied costs the stop nothing (snapshot_live_begin).
+  snapshot_live_filter "$AGENTOS_HOME/data" "$plan/list" || true
   entries="$(tr -cd '\0' < "$plan/list" | wc -c | tr -d ' ')"
   kb="$(cd "$AGENTOS_HOME/data" && xargs -0 ls -ldn -- < "$plan/list" 2>/dev/null \
         | awk '{s += $5} END {printf "%d", s / 1024}')" || kb=""
@@ -3154,7 +3156,7 @@ UPGRADE_ANNOUNCED_SECONDS=""
 
 announce_going_down() { # announce_going_down <from> <to> — the pre-stop notice, BEFORE the stop
   UPGRADE_ANNOUNCED_SECONDS=""
-  local from="$1" to="$2" port token body reply outcome
+  local from="$1" to="$2" port token body reply outcome warn_owner=false
   local -a auth=()
   upgrade_eta
   port="$(dotenv_val AGENTOS_PORT)"
@@ -3164,9 +3166,14 @@ announce_going_down() { # announce_going_down <from> <to> — the pre-stop notic
   # An array, never `${token:+-H "…"}`: the unquoted form word-splits the header
   # and curl receives `x-internal-token:` and the value as two arguments.
   [ -n "$token" ] && auth=(-H "x-internal-token: $token")
-  body="$(jq -nc --arg from "$from" --arg to "$to" \
+  # The poller says this update ran out of deferral in the middle of the
+  # owner's conversation: the one case the core tells the chat BEFORE the stop
+  # (12418agqr7x). Every other update stays silent until the node is back.
+  [ "${AGENTOS_UPGRADE_WARN_OWNER:-0}" = 1 ] && warn_owner=true
+  body="$(jq -nc --arg from "$from" --arg to "$to" --argjson warn_owner "$warn_owner" \
             --argjson eta "$UPGRADE_ETA_SECONDS" --arg basis "$UPGRADE_ETA_BASIS" \
-            '{from:$from,to:$to,eta_seconds:$eta,basis:$basis}' 2>/dev/null)" || body=""
+            '{from:$from,to:$to,eta_seconds:$eta,basis:$basis}
+             + (if $warn_owner then {warn_owner:true} else {} end)' 2>/dev/null)" || body=""
   if [ -z "$body" ]; then
     warn "could not compose the going-down notice; continuing with the upgrade"
     return 0
@@ -3353,22 +3360,262 @@ snapshot_sqlite_copy() {
   return 0
 }
 
-systemd_backup_sqlite() { # systemd_backup_sqlite <label> — <label> is the code tag this snapshot belongs next to. Prints the new dir's path on stdout (nothing if managed Postgres and no local database). Never touches .last-upgrade — callers decide that.
-  local label="${1:?systemd_backup_sqlite needs a label}"
-  local ts dest newest=""
+# ── the live copy: most of the snapshot is taken while the node still runs ──
+#
+# THE MEASUREMENT (ClickUp 12418agqr7x, hub, 2027-01-01, 4.301.0 -> 4.301.1):
+# 482 s dark, 421 s of it the snapshot of 9.3 GB; stopping the unit took 20 s.
+# Five releases that day, 36 minutes of silence. Nearly all of those bytes sit
+# in a few large files: the SQLite databases and git packs. So they are copied
+# BEFORE the stop, and the stopped node pays only for what changed since.
+#
+# Two rules make the copy equal to one taken after the stop:
+#
+#   1. A large file is reused only when its size, mtime, ctime and inode after
+#      the stop are the ones read BEFORE it was copied. ctime moves on every
+#      write and cannot be set by hand, so "same" means nobody wrote to it
+#      since. Anything else is copied again, as before.
+#
+#   2. A SQLite database in WAL mode changes all the time, so it is HELD
+#      instead: a read-only connection of the service account keeps one read
+#      transaction open from before the copy until the WAL has been copied.
+#      While a reader is there SQLite may neither move a frame newer than its
+#      snapshot into the main file nor reset the WAL that holds it. So the main
+#      file copied live + the WAL copied after the stop are the whole database:
+#      every page the main file could have gained meanwhile is also in that
+#      WAL. The node keeps writing all along (readers do not block writers),
+#      and its close cannot fold the WAL away, because it is not the last
+#      connection. This is how WAL-shipping backups (Litestream) work. (A
+#      reader that starts on a fully checkpointed WAL holds read lock 0: then
+#      the WAL may restart, but the main file cannot change at all.)
+#      -shm is not taken: it is an index SQLite rebuilds from the WAL.
+#
+# It is an optimisation with one answer to every doubt: no GNU find, no space,
+# a copy that failed or ran past its limit, a holder that died, a database that
+# does not open: the live copy is dropped and everything is copied after the
+# stop, as it always was. A snapshot is never taken from a live copy that
+# could not be vouched for.
+SNAPSHOT_LIVE_MIN_KB="${AGENTOS_SNAPSHOT_LIVE_MIN_KB:-1024}"   # smaller files are not worth a stat: the stopped copy takes them
+SNAPSHOT_LIVE_TIMEOUT="${AGENTOS_SNAPSHOT_LIVE_TIMEOUT:-900}"  # seconds; the poller's unit has 45 minutes for the whole upgrade
+SNAPSHOT_LIVE_DIR=""         # the staged copy, empty when there is none
+SNAPSHOT_LIVE_PID=""         # the holder
+SNAPSHOT_LIVE_CTL_FD=""      # the holder's stdin: it lives exactly as long as this is open
+SNAPSHOT_LIVE_OUT_FD=""
+SNAPSHOT_ROOM_MADE=0
+
+# Prints one NUL-ended path per database it holds, then `ready`. Exits without
+# closing the connections, so it never checkpoints the live database itself.
+SNAPSHOT_HOLD_JS='
+const { DatabaseSync } = require("node:sqlite");
+const held = [];
+const stop = () => process.exit(held.length >= 0 ? 0 : 1);
+process.stdin.on("end", stop).on("error", stop).resume();
+for (const file of process.argv.slice(1)) {
+  try {
+    const db = new DatabaseSync(file, { readOnly: true });
+    db.exec("PRAGMA busy_timeout = 5000");
+    if (db.prepare("PRAGMA journal_mode").get().journal_mode !== "wal") { db.close(); continue; }
+    db.exec("BEGIN");
+    db.prepare("SELECT count(*) AS n FROM sqlite_master").get();
+    held.push(db);
+    require("node:fs").writeSync(1, file + "\0");
+  } catch (e) {
+    console.error(file + ": " + e.message);
+  }
+}
+require("node:fs").writeSync(1, "ready\0");
+'
+
+# snapshot_large_files <data> <list> — one NUL-ended record per large regular
+# file of the list: "<size> <mtime> <ctime> <inode> <path>", sorted.
+# The sidecars of a database are never large files: they belong to the stop.
+snapshot_large_files() {
+  (cd "$1" && xargs -0 -r sh -c \
+      'min=$1; shift; exec find "$@" -maxdepth 0 -type f -size "+${min}k" ! -name "*-wal" ! -name "*-shm" ! -name "*-journal" -printf "%s %T@ %C@ %i %p\0"' \
+      sh "$((SNAPSHOT_LIVE_MIN_KB - 1))" < "$2" 2>/dev/null) | LC_ALL=C sort -z
+}
+
+# snapshot_make_room — room for the snapshot about to be taken: keep-1 old ones
+# plus this one, so the disk never holds keep+1, not even for the length of the
+# copy. Once per run: with a live copy it happens before the stop.
+snapshot_make_room() {
+  [ "$SNAPSHOT_ROOM_MADE" = 0 ] || return 0
+  SNAPSHOT_ROOM_MADE=1
+  local newest=""
   if uses_managed_postgres; then
-    info "DATABASE_URL is set: copying the local SQLite databases only (managed PostgreSQL backups are external)" >&2
-    # No .last-upgrade pins the previous copy in this mode, and the prune below
-    # runs before the new one exists: a failed copy must not leave none.
+    # No .last-upgrade pins the previous copy in this mode, and the prune runs
+    # before the new one exists: a failed copy must not leave none.
     newest="$(find "$BACKUP_DIR" -mindepth 1 -maxdepth 1 -type d -name '[0-9]*T[0-9]*Z-*' 2>/dev/null | LC_ALL=C sort | tail -1)" || newest=""
   fi
-  ts="$(date -u +%Y%m%dT%H%M%SZ)"
-  dest="$BACKUP_DIR/${ts}-${label}"
-  # Make room first: keep-1 old snapshots plus the one about to be copied, so
-  # the disk never holds keep+1 of them, not even for the length of the copy.
   systemd_prune_backups 1 "$newest"
   # Checkouts are not in a managed-PG copy, so there is nothing to slim down.
   uses_managed_postgres || systemd_prune_orphans
+}
+
+# snapshot_live_begin — takes the live copy; without one SNAPSHOT_LIVE_DIR stays
+# empty. Call it as `snapshot_live_begin || true`: nothing in here may end an
+# upgrade. snapshot_make_room goes before it, snapshot_live_end after the copy.
+snapshot_live_begin() {
+  local data="$AGENTOS_HOME/data" live kb avail started why=""
+  SNAPSHOT_LIVE_DIR=""
+  rm -rf "${BACKUP_DIR:?}"/.live-* 2>/dev/null || true   # what a killed upgrade left
+  [ -d "$data" ] || return 0
+  find "$data" -maxdepth 0 -printf '' 2>/dev/null || return 0
+  started="$(date +%s)"
+  live="$BACKUP_DIR/.live-$$"
+  mkdir -p "$live/data" "$live/plan" 2>/dev/null || return 0
+  chmod 700 "$live" 2>/dev/null || true
+  SNAPSHOT_LIVE_DIR="$live"
+  # A death between here and snapshot_live_end must not leave gigabytes behind.
+  # Shared with upgrade_abort_report, like the staging trap in systemd_upgrade.
+  trap 'rc=$?; snapshot_live_end; upgrade_abort_report $rc' EXIT
+  snapshot_plan "$data" "$live/plan" 2>/dev/null || true
+  snapshot_live_hold "$data" "$live/plan/list" || true
+  # Read before the copy and after the hold: see rule 1.
+  snapshot_large_files "$data" "$live/plan/list" > "$live/before" || true
+  kb="$(tr '\0' '\n' < "$live/before" | awk '{s += $1} END {printf "%d", s / 1024}')"
+  if [ "${kb:-0}" -eq 0 ]; then
+    snapshot_live_end
+    return 0
+  fi
+  avail="$(df -Pk "$BACKUP_DIR" 2>/dev/null | awk 'NR == 2 {print $4}')"
+  case "$avail" in ''|*[!0-9]*) avail=0 ;; esac
+  # A full disk under a RUNNING node is worse than a long stop.
+  if [ "$avail" -lt $(( kb + 1048576 )) ]; then
+    why="$(( avail / 1024 )) MB free for $(( kb / 1024 )) MB"
+  elif ! snapshot_live_copy "$data" "$live"; then
+    why="the copy failed or took longer than ${SNAPSHOT_LIVE_TIMEOUT}s"
+  fi
+  if [ -n "$why" ]; then
+    warn "no live copy ($why) — the snapshot is taken after the stop" >&2
+    snapshot_live_end
+    return 0
+  fi
+  info "live copy: $(( kb / 1024 )) MB in $(( $(date +%s) - started ))s while the node runs" >&2
+}
+
+# snapshot_live_hold <data> <list> — starts the holder over the databases of the
+# list the node has open (both sidecars are there); <live>/held names those it got.
+snapshot_live_hold() {
+  local data="$1" list="$2" live="$SNAPSHOT_LIVE_DIR" node="$AGENTOS_HOME/node/bin/node" rel line i
+  local -a dbs=()
+  : > "$live/held"
+  while IFS= read -r -d '' rel; do
+    dbs+=("$data/$rel")
+  done < <(snapshot_large_files "$data" "$list" | while IFS= read -r -d '' line; do
+             rel="${line#* * * * }"
+             case "$rel" in *.db) [ -f "$data/$rel-wal" ] && [ -f "$data/$rel-shm" ] && printf '%s\0' "$rel" ;; esac
+           done)
+  [ "${#dbs[@]}" -gt 0 ] || return 0
+  if [ ! -x "$node" ]; then node="$(command -v node 2>/dev/null)" || return 0; fi
+  mkfifo -m 600 "$live/ctl" "$live/out" || return 0
+  exec {SNAPSHOT_LIVE_OUT_FD}<>"$live/out"
+  snapshot_as_account "$node" --no-warnings -e "$SNAPSHOT_HOLD_JS" "${dbs[@]}" \
+    < "$live/ctl" > "$live/out" 2> "$live/hold.log" &
+  SNAPSHOT_LIVE_PID=$!
+  # Opened after the fork, so the holder has no copy of its own stdin's write
+  # end and sees EOF the moment this process closes it or dies.
+  exec {SNAPSHOT_LIVE_CTL_FD}<>"$live/ctl"
+  for ((i = 0; i < 60; i++)); do
+    line=""
+    if IFS= read -r -d '' -t 1 -u "$SNAPSHOT_LIVE_OUT_FD" line; then
+      [ "$line" != ready ] || return 0
+      printf '%s\0' "${line#"$data"/}" >> "$live/held"
+    else
+      kill -0 "$SNAPSHOT_LIVE_PID" 2>/dev/null || break
+    fi
+  done
+  : > "$live/held"   # never said ready: holds nothing we may rely on
+}
+
+snapshot_live_copy() { # snapshot_live_copy <data> <live> — the large files of <live>/before into <live>/data
+  local rc line
+  while IFS= read -r -d '' line; do printf '%s\0' "${line#* * * * }"; done < "$2/before" > "$2/paths"
+  # Paced (a second's pause per 64 MB) and at low priority: the node is serving
+  # its owner from the same disk. tar's exit 1, "changed as we read it", is
+  # what a live database does; rules 1 and 2 decide later what is usable.
+  rc="$(set +e
+        timeout "$SNAPSHOT_LIVE_TIMEOUT" nice -n 19 tar -C "$1" --null --no-recursion --ignore-failed-read \
+            --checkpoint=6400 --checkpoint-action=sleep=1 -T "$2/paths" -cf - 2>/dev/null \
+          | tar -C "$2/data" -xpf - 2>/dev/null
+        echo "${PIPESTATUS[*]}")"
+  case "$rc" in "0 0"|"1 0") return 0 ;; *) return 1 ;; esac
+}
+
+# snapshot_live_filter <data> <list> — takes out of the list what the live copy
+# still answers for, and names it in <live>/reuse. On 1 the list is untouched
+# and the live copy must not be used.
+snapshot_live_filter() {
+  local data="$1" list="$2" live="$SNAPSHOT_LIVE_DIR" rel line now
+  [ -n "$live" ] && [ -f "$live/before" ] || return 0
+  snapshot_large_files "$data" "$list" > "$live/now" || true   # a file that vanished is no error
+  LC_ALL=C comm -z -12 "$live/before" "$live/now" \
+    | while IFS= read -r -d '' line; do printf '%s\0' "${line#* * * * }"; done > "$live/reuse.all" || return 1
+  : > "$live/drop"
+  if [ -s "$live/held" ] && kill -0 "$SNAPSHOT_LIVE_PID" 2>/dev/null; then
+    while IFS= read -r -d '' rel; do
+      # The same file still: a database that was REPLACED is not the held one.
+      now="$(tr '\0' '\n' < "$live/now" | awk -v p="$rel" '{i = $4; sub(/^[^ ]+ [^ ]+ [^ ]+ [^ ]+ /, "")} $0 == p {print i}')"
+      [ -n "$now" ] && tr '\0' '\n' < "$live/before" \
+        | awk -v p="$rel" -v i="$now" '{j = $4; sub(/^[^ ]+ [^ ]+ [^ ]+ [^ ]+ /, "")} $0 == p && j == i {f = 1} END {exit !f}' || continue
+      printf '%s\0' "$rel" >> "$live/reuse.all"
+      printf '%s\0' "$rel-shm" >> "$live/drop"
+    done < "$live/held"
+  elif [ -s "$live/held" ]; then
+    warn "live copy: the process holding the databases is gone — they are copied again" >&2
+  fi
+  LC_ALL=C sort -zu "$live/reuse.all" > "$live/reuse" \
+    && LC_ALL=C sort -zu "$live/reuse" "$live/drop" > "$live/out-of-list" \
+    && LC_ALL=C sort -zu "$list" > "$live/all" \
+    && LC_ALL=C comm -z -23 "$live/all" "$live/out-of-list" > "$live/rest" \
+    && mv -f "$live/rest" "$list"
+}
+
+# snapshot_live_link <dest> — puts the reused files into the snapshot (hard
+# links: same disk, no bytes move) and opens every held database there, so a
+# copy SQLite cannot read never becomes the snapshot.
+snapshot_live_link() {
+  local dest="$1" live="$SNAPSHOT_LIVE_DIR" rel
+  [ -n "$live" ] && [ -s "$live/reuse" ] || return 0
+  (cd "$live/data" && xargs -0 -r cp -l --parents -t "$dest" -- < "$live/reuse") || return 1
+  # Alive until here means the WAL was held for the whole of its copy.
+  if [ -s "$live/drop" ]; then
+    kill -0 "$SNAPSHOT_LIVE_PID" 2>/dev/null || return 1
+    while IFS= read -r -d '' rel; do
+      sqlite_migration_head "$dest/${rel%-shm}" >/dev/null || return 1
+    done < "$live/drop"
+  fi
+}
+
+snapshot_live_end() { # lets the databases go and removes the staged copy. Idempotent, never fails.
+  local live="$SNAPSHOT_LIVE_DIR" i
+  [ -n "$live" ] || return 0
+  SNAPSHOT_LIVE_DIR=""
+  if [ -n "$SNAPSHOT_LIVE_CTL_FD" ]; then exec {SNAPSHOT_LIVE_CTL_FD}>&-; SNAPSHOT_LIVE_CTL_FD=""; fi
+  if [ -n "$SNAPSHOT_LIVE_PID" ]; then
+    # It leaves on EOF; the read is a pause that needs no child process.
+    for ((i = 0; i < 50; i++)); do
+      kill -0 "$SNAPSHOT_LIVE_PID" 2>/dev/null || break
+      IFS= read -r -t 0.1 -u "$SNAPSHOT_LIVE_OUT_FD" _ || true
+    done
+    kill "$SNAPSHOT_LIVE_PID" 2>/dev/null || true
+    wait "$SNAPSHOT_LIVE_PID" 2>/dev/null || true
+    SNAPSHOT_LIVE_PID=""
+  fi
+  if [ -n "$SNAPSHOT_LIVE_OUT_FD" ]; then exec {SNAPSHOT_LIVE_OUT_FD}>&-; SNAPSHOT_LIVE_OUT_FD=""; fi
+  rm -rf "${live:?}" 2>/dev/null || true
+  if [ -n "${MANUAL_UPGRADE_TO:-}" ]; then trap upgrade_abort_report EXIT; else trap - EXIT; fi
+  return 0
+}
+
+systemd_backup_sqlite() { # systemd_backup_sqlite <label> — <label> is the code tag this snapshot belongs next to. Prints the new dir's path on stdout (nothing if managed Postgres and no local database). Never touches .last-upgrade — callers decide that.
+  local label="${1:?systemd_backup_sqlite needs a label}"
+  local ts dest
+  if uses_managed_postgres; then
+    info "DATABASE_URL is set: copying the local SQLite databases only (managed PostgreSQL backups are external)" >&2
+  fi
+  ts="$(date -u +%Y%m%dT%H%M%SZ)"
+  dest="$BACKUP_DIR/${ts}-${label}"
+  snapshot_make_room
   # What is copied: the SQLite files, state/ among them; .aop/ — the agent run-state (in-flight
   # run dirs, cursors), which docker mode captures by tarring the whole /data
   # volume, so bare metal must snapshot it too or a rollback would strand the
@@ -3394,7 +3641,19 @@ systemd_backup_sqlite() { # systemd_backup_sqlite <label> — <label> is the cod
       warn "no local SQLite database under $AGENTOS_HOME/data: nothing to copy" >&2
       return 0
     fi
-    snapshot_copy "$AGENTOS_HOME/data" "$dest" && break
+    # `if`, not a bare call: errexit here would end the upgrade with the node down.
+    if snapshot_live_filter "$AGENTOS_HOME/data" "$dest/$SNAPSHOT_MANIFEST/list" \
+       && snapshot_copy "$AGENTOS_HOME/data" "$dest" && snapshot_live_link "$dest"; then
+      break
+    fi
+    if [ -n "$SNAPSHOT_LIVE_DIR" ]; then
+      # Not one of the attempts: what failed may be the live copy itself. (This
+      # runs in the caller's $(…); the caller still owns the real cleanup.)
+      warn "the snapshot with the live copy failed — copying everything from the stopped node" >&2
+      SNAPSHOT_LIVE_DIR=""
+      rm -rf "${dest:?}"
+      continue
+    fi
     if [ "$attempt" -ge "$attempts" ]; then
       # An incomplete snapshot named like a complete one is a trap for the
       # next rollback that picks it: it goes, and the line says so.
@@ -4212,6 +4471,10 @@ systemd_upgrade() { # systemd_upgrade [tag]  — empty tag = latest stable
   schema_compat_preflight "$prev" "$tag"
 
   step "Upgrading $prev → $tag"
+  # The heavy part of the snapshot, while the node still serves. Before the
+  # notice, because the window it names is priced for what is left to copy.
+  snapshot_make_room
+  snapshot_live_begin || true
   # The LAST moment anything on this node can speak to the owner: after this the
   # core is gone for the whole snapshot+swap+boot window. Blocking and bounded —
   # it returns only once the core has put the line in the chat (or given up), so
@@ -4248,8 +4511,10 @@ systemd_upgrade() { # systemd_upgrade [tag]  — empty tag = latest stable
   # consistent copy: the unit is stopped. A snapshot that cannot be taken ends
   # the upgrade HERE, before anything is replaced (12418agjh5h).
   snap="$(systemd_backup_sqlite "$prev" | tail -1)"
+  snapshot_live_end
   [ "$snap" != "$SNAPSHOT_FAILED_MARK" ] || systemd_upgrade_snapshot_abort "$prev" "$tag" "$stop_epoch"
   snap_seconds=$(( $(date +%s) - snap_started ))
+  info "stopped in $(( snap_started - stop_epoch ))s, snapshot finished in ${snap_seconds}s"
   record_upgrade_snapshot "$snap"   # pairs snapshot + code tag atomically, before the swap
   if [ -n "$RECOVERY_EPISODE" ] && [ -n "$snap" ]; then
     recovery_episode_prepared "$snap" || { RECOVERY_EPISODE=""; warn "could not record the snapshot in the recovery episode"; }
@@ -4597,8 +4862,11 @@ cmd_list_failed() {
 systemd_backup() { # manual, standalone backup — leaves the unit running afterward; NEVER touches .last-upgrade
   local tag out
   tag="$(basename "$(readlink "$AGENTOS_HOME/current")")"
+  snapshot_make_room
+  snapshot_live_begin || true
   systemctl stop "$AGENTOS_SERVICE"
   out="$(systemd_backup_sqlite "$tag" | tail -1)"
+  snapshot_live_end
   systemctl start "$AGENTOS_SERVICE" || true   # a failed activation IS a failed healthz below
   if ! wait_healthz; then
     journalctl -u "$AGENTOS_SERVICE" -n 30 --no-pager || true
